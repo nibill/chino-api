@@ -660,6 +660,18 @@ the watched state is served:
   next episode in a finished one's place: with that one's own resume point
   where it has one, a card like any other in progress; else at 0, `up_next`.
 
+Continue Watching also counts a title finished by its watched mark, where
+the mark is no older than the saved position. The players mark a title
+where its credits begin, or at 95 %, and go on saving the position after
+it; a save of that play (a position no lower than the one before, which
+was in the title's second half) moves the mark along to the save's time, so
+a title left in its credits is finished. A mark sent after a position of
+its play, as the phone sends what it kept offline, takes that position's
+time. A lower position starts the title again: it comes back as one being
+watched, the mark staying behind. So a mark's `watched_at`, which orders
+`GET /api/v1/me/watched`, is the time of the play's last position in its
+credits, not of the moment it was marked.
+
 ### Downloads
 
 A phone keeps downloads (packaged titles fetched from the playback routes) and
@@ -694,6 +706,8 @@ says whether it may offer them. Two routes serve it.
   optional JSON body: a watched mark the phone kept while it had no
   connection. The title is watched at `now()` minus the age, or later where
   it was watched again since. Without a body the mark is now's, as before.
+  A mark older than a position of the same play (the phone sends its
+  positions first) takes the position's time, as below.
 
 ### Stream tokens
 

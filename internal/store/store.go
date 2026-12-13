@@ -164,40 +164,77 @@ func (s *Store) ListContinueWatching(ctx context.Context, userID string, limit i
 // MarkWatched inserts (or refreshes) a watched_history row for each of
 // itemIDs, in one statement: the episodes of one file are watched together.
 // Idempotent: re-watching bumps watched_at to now() so the most-recent watch
-// wins. ErrAccountDeleted once the account's deletion has begun (asAccount).
+// wins. A mark older than a position of the same play saved meanwhile joins
+// it (markJoinsItsPlay). ErrAccountDeleted once the account's deletion has
+// begun (asAccount).
 func (s *Store) MarkWatched(ctx context.Context, userID string, itemIDs ...string) error {
 	itemIDs = distinct(itemIDs)
 	if s == nil || s.p == nil || userID == "" || len(itemIDs) == 0 {
 		return nil
 	}
 	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
 			`INSERT INTO watched_history (user_id, item_id, watched_at)
 			 SELECT $1, id, now() FROM unnest($2::text[]) AS t(id)
 			 ON CONFLICT (user_id, item_id) DO UPDATE
 			   SET watched_at = now()`,
-			userID, itemIDs)
-		return err
+			userID, itemIDs); err != nil {
+			return err
+		}
+		return markJoinsItsPlay(ctx, tx, userID, itemIDs)
 	})
 }
 
 // MarkWatchedPlayed is MarkWatched for a title finished ago before now (a
 // position a phone kept without a connection): watched then, or later where
-// it was watched again since.
+// it was watched again since. The phone sends its positions first and its
+// marks after them, so the mark of a play left in its credits comes in older
+// than the play's last position, and joins it (markJoinsItsPlay).
 func (s *Store) MarkWatchedPlayed(ctx context.Context, userID string, ago time.Duration, itemIDs ...string) error {
 	itemIDs = distinct(itemIDs)
 	if s == nil || s.p == nil || userID == "" || len(itemIDs) == 0 {
 		return nil
 	}
 	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
 			`INSERT INTO watched_history AS w (user_id, item_id, watched_at)
 			 SELECT $1, id, now() - ($3::double precision * interval '1 millisecond') FROM unnest($2::text[]) AS t(id)
 			 ON CONFLICT (user_id, item_id) DO UPDATE
 			   SET watched_at = GREATEST(w.watched_at, EXCLUDED.watched_at)`,
-			userID, itemIDs, max(ago, 0).Milliseconds())
-		return err
+			userID, itemIDs, max(ago, 0).Milliseconds()); err != nil {
+			return err
+		}
+		return markJoinsItsPlay(ctx, tx, userID, itemIDs)
 	})
+}
+
+// markJoinsItsPlay moves the marks of userID's itemIDs that are older than
+// their row to the row's time, where the row is of the same play: had the
+// play run on from the mark to the saved position, the mark sat in the
+// title's second half (the position less the seconds between the mark and
+// the save at least half the length, the length known). It is migration
+// 011's rule, for a mark written after a position of its play: a mark the
+// phone kept without a connection, sent after the positions, or one whose
+// transaction began before a save that was written first. A title started
+// again from its beginning after the mark keeps its card.
+func markJoinsItsPlay(ctx context.Context, tx pgx.Tx, userID string, itemIDs []string) error {
+	_, err := tx.Exec(ctx,
+		`UPDATE watched_history w
+		    SET watched_at = p.updated_at
+		   FROM playback_progress p
+		  WHERE w.user_id = $1 AND w.item_id = ANY($2::text[])
+		    AND p.user_id = w.user_id AND p.item_id = w.item_id
+		    AND w.watched_at < p.updated_at
+		    AND p.duration_sec > 0
+		    AND p.position_sec - EXTRACT(EPOCH FROM (p.updated_at - w.watched_at)) >= p.duration_sec / 2`,
+		userID, itemIDs)
+	return err
 }
 
 // distinct is ids without the empty ones and without repeats, in their
@@ -268,6 +305,9 @@ func (s *Store) UnmarkWatched(ctx context.Context, userID string, itemIDs ...str
 		return nil
 	}
 	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx,
 			`DELETE FROM watched_history WHERE user_id = $1 AND item_id = ANY($2)`,
 			userID, itemIDs)
@@ -526,8 +566,10 @@ func (s *Store) BumpFeedbackReport(ctx context.Context, fingerprint string) (int
 // markGoesOn is that, in the statement that saves the position: before is
 // the rows as they stood (the statement's snapshot, which its own write does
 // not change), saved the rows written, with their time, $3 the new position.
-// It moves no mark of a row the write did not win. lockRows, the statement
-// before it, holds the rows, so that the snapshot is the last one written.
+// It moves no mark of a row the write did not win: such a row is newer than
+// the save, and a mark no older than it newer still, which GREATEST keeps.
+// lockRows, the statement before it, holds the rows, so that the snapshot is
+// the last one written.
 const markGoesOn = `
 	before AS (
 	  SELECT item_id, position_sec, duration_sec, updated_at
@@ -546,7 +588,10 @@ const markGoesOn = `
 	)`
 
 // lockRows locks the rows of userID's itemIDs there are, for the rest of tx,
-// in the order of their ids.
+// in the order of their ids. Every write of a watched mark takes it first, as
+// every save does: a save writes the marks of the rows it holds, and a mark
+// written in the file's own order without it would deadlock with a save of
+// the same file whose ids sort the other way.
 func lockRows(ctx context.Context, tx pgx.Tx, userID string, itemIDs []string) error {
 	_, err := tx.Exec(ctx,
 		`SELECT 1 FROM playback_progress

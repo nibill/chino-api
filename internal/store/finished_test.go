@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -283,49 +284,212 @@ func TestATitleMarkedOverAStaleRowAndStartedAgainIsACard(t *testing.T) {
 	}
 }
 
-// The positions and the mark a phone kept without a connection, sent later
-// with their ages, finish a title left in its credits as the live ones do;
-// the mark moves to the position's time, and only for the ids the write was
-// written for: a newer row another device wrote meanwhile keeps its mark.
+// A play a phone kept without a connection and left in its credits is
+// finished once the phone sends it as it does: the play's last position,
+// with its age, first, and the watched mark, older than it, after it. The
+// mark joins the position of its play, whatever row the title had before.
+// A title the phone played again from its start after the mark, one paused
+// in its credits for long, and one of unknown length keep their card.
 func TestAQueuedPlayLeftInItsCreditsIsFinished(t *testing.T) {
 	st := testStore(t)
 	ctx := context.Background()
-	user := "viewer-queued"
-	ids := []string{"q1", "q2"}
-	played := func(pos int, ago time.Duration) []string {
-		t.Helper()
-		won, err := st.SaveProgressPlayed(ctx, user, ids, pos, 2820, ago)
-		if err != nil {
+	for _, c := range []struct {
+		name   string
+		before int // the row before the phone went offline; -1 none
+	}{
+		{"no row", -1}, {"a row in the first half", 600}, {"a row in the second half", 2600},
+	} {
+		user := "viewer-queued-" + strings.ReplaceAll(c.name, " ", "-")
+		ids := []string{"q1", "q2"}
+		if c.before >= 0 {
+			save(t, st, user, ids, c.before, 2820)
+			if _, err := st.p.Exec(ctx, `UPDATE playback_progress SET updated_at = updated_at - interval '2 hours' WHERE user_id = $1`, user); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Marked at 44:10, 90 s ago; left at 44:30, 70 s ago.
+		if won, err := st.SaveProgressPlayed(ctx, user, ids, 2670, 2820, 70*time.Second); err != nil || len(won) != 2 {
+			t.Fatalf("%s: the queued position was written for %v (%v)", c.name, won, err)
+		}
+		if err := st.MarkWatchedPlayed(ctx, user, 90*time.Second, ids...); err != nil {
 			t.Fatal(err)
 		}
-		return won
+		for _, id := range ids {
+			isFinished(t, st, user, id, true, c.name+": queued as the phone sends it")
+		}
 	}
-	played(2640, 40*time.Second)
-	if err := st.MarkWatchedPlayed(ctx, user, 35*time.Second, ids...); err != nil {
+
+	// Cards, all offline: left in the credits, then played again from the
+	// start to 30:00 (the mark an hour ago, the position 20 min ago); paused
+	// in the credits longer than the stretch from the half to the mark (the
+	// mark at 44:10, left at 44:30 half an hour later); a title whose length
+	// is not known.
+	user := "viewer-queued-cards"
+	for _, c := range []struct {
+		id              string
+		pos, dur        int
+		left, markedAgo time.Duration
+	}{
+		{"again", 1800, 2820, 20 * time.Minute, time.Hour},
+		{"paused", 2670, 2820, 90 * time.Second, 30*time.Minute + 110*time.Second},
+		{"no-length", 2670, 0, 70 * time.Second, 90 * time.Second},
+	} {
+		if _, err := st.SaveProgressPlayed(ctx, user, []string{c.id}, c.pos, c.dur, c.left); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkWatchedPlayed(ctx, user, c.markedAgo, c.id); err != nil {
+			t.Fatal(err)
+		}
+		isFinished(t, st, user, c.id, false, c.id+": queued, not of the mark's play")
+	}
+}
+
+// A position the phone kept comes in after the TV has gone on in the same
+// file's credits: it is not written for the rows the TV wrote later, and it
+// moves no mark of theirs; where it is written, a mark newer than it stays
+// where it is; the phone's mark, older, changes nothing.
+func TestALateQueuedPositionMovesNoMarkOfANewerRow(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	user := "viewer-two-devices"
+	ids := []string{"q1", "q2"}
+	save(t, st, user, ids, 2640, 2820)
+	if _, err := st.p.Exec(ctx, `UPDATE playback_progress SET updated_at = updated_at - interval '1 minute' WHERE user_id = $1`, user); err != nil {
 		t.Fatal(err)
 	}
-	played(2650, 30*time.Second)
-	for _, id := range ids {
-		isFinished(t, st, user, id, true, "a queued save after the queued mark")
+	if err := st.MarkWatched(ctx, user, ids...); err != nil {
+		t.Fatal(err)
 	}
-	// The TV saves q2 just now; the phone's later second comes in after it.
-	save(t, st, user, []string{"q2"}, 2655, 2820)
-	q2 := markedAt(t, st, user, "q2")
-	if won := played(2660, 20*time.Second); strings.Join(won, " ") != "q1" {
-		t.Fatalf("the queued save was written for %v, want q1 alone", won)
+	save(t, st, user, []string{"q2"}, 2650, 2820)
+	q1, q2 := markedAt(t, st, user, "q1"), markedAt(t, st, user, "q2")
+	// The phone's position is further on, and older.
+	won, err := st.SaveProgressPlayed(ctx, user, ids, 2655, 2820, 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(won, " ") != "q1" {
+		t.Fatalf("the queued position was written for %v, want q1 alone", won)
 	}
 	if got := markedAt(t, st, user, "q2"); !got.Equal(q2) {
-		t.Errorf("a queued save not written for q2 moved its mark: %v, was %v", got, q2)
+		t.Errorf("a queued position not written for q2 moved its mark: %v, was %v", got, q2)
 	}
-	var saved time.Time
-	if err := st.p.QueryRow(ctx, `SELECT updated_at FROM playback_progress WHERE user_id = $1 AND item_id = 'q1'`, user).Scan(&saved); err != nil {
+	if got := markedAt(t, st, user, "q1"); !got.Equal(q1) {
+		t.Errorf("a queued position older than q1's mark moved it: %v, was %v", got, q1)
+	}
+	if err := st.MarkWatchedPlayed(ctx, user, 30*time.Second, ids...); err != nil {
 		t.Fatal(err)
 	}
-	if got := markedAt(t, st, user, "q1"); !got.Equal(saved) {
-		t.Errorf("q1's mark is at %v, want the queued position's time %v", got, saved)
+	if got := markedAt(t, st, user, "q2"); !got.Equal(q2) {
+		t.Errorf("an older queued mark moved q2's: %v, was %v", got, q2)
 	}
 	for _, id := range ids {
-		isFinished(t, st, user, id, true, "left in the credits")
+		isFinished(t, st, user, id, true, "two devices in the credits")
+	}
+}
+
+// A mark whose transaction began before a save of the same play, which is
+// written first, joins that save: it waits for the save's row, and is then
+// older than it. The play left in its credits after that is finished.
+func TestAMarkThatLostARaceWithASaveJoinsIt(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	user := "viewer-race"
+	save(t, st, user, []string{"ep"}, 2640, 2820)
+	// The save holds the row.
+	saving, err := st.p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = saving.Rollback(ctx) }()
+	if _, err := saving.Exec(ctx, `SELECT 1 FROM playback_progress WHERE user_id = $1 FOR UPDATE`, user); err != nil {
+		t.Fatal(err)
+	}
+	var holder int
+	if err := saving.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	// The mark begins, at a time before the save is written.
+	marked := make(chan error, 1)
+	go func() { marked <- st.MarkWatched(ctx, user, "ep") }()
+	deadline := time.Now().Add(10 * time.Second)
+	var waiting bool
+	for !waiting && time.Now().Before(deadline) {
+		select {
+		case err := <-marked:
+			marked <- err
+			waiting = true // done without waiting for the row
+		default:
+			if err := st.p.QueryRow(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1::integer = ANY(pg_blocking_pids(pid)))`, holder).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if !waiting {
+		t.Fatal("the mark neither waited for the row nor ended")
+	}
+	time.Sleep(20 * time.Millisecond)
+	// The save is written after the mark's transaction began, and first.
+	if _, err := saving.Exec(ctx,
+		`UPDATE playback_progress SET position_sec = 2650, updated_at = clock_timestamp() WHERE user_id = $1`, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := saving.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-marked; err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range []int{2660, 2670} {
+		save(t, st, user, []string{"ep"}, pos, 2820)
+	}
+	isFinished(t, st, user, "ep", true, "a mark that lost a race with a save, then left in the credits")
+}
+
+// Marks, unmarks and saves of a file of two episodes at once, the holder's
+// id sorting after the covered one's, never deadlock: each write takes the
+// file's rows in the order of their ids before it writes a mark.
+func TestMarksAndSavesOfAFileAtOnceDoNotDeadlock(t *testing.T) {
+	st := testStoreSized(t, 24)
+	ctx := context.Background()
+	file := []string{"zz-holder", "aa-covered"}
+	var mu sync.Mutex
+	failed := map[string]int{}
+	note := func(err error) {
+		if err != nil {
+			mu.Lock()
+			failed[err.Error()]++
+			mu.Unlock()
+		}
+	}
+	stop := time.Now().Add(60 * time.Second)
+	for i := 0; i < 120 && time.Now().Before(stop); i++ {
+		user := "viewer-at-once-" + strconv.Itoa(i)
+		save(t, st, user, file, 2640, 2820)
+		if err := st.MarkWatched(ctx, user, file...); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for k := 0; k < 3; k++ {
+			wg.Add(4)
+			go func() { defer wg.Done(); note(st.MarkWatched(ctx, user, file...)) }()
+			go func() { defer wg.Done(); note(st.MarkWatchedPlayed(ctx, user, time.Millisecond, file...)) }()
+			go func(k int) { defer wg.Done(); note(st.SaveProgress(ctx, user, file, 2650+k, 2820)) }(k)
+			go func(k int) {
+				defer wg.Done()
+				_, err := st.SaveProgressPlayed(ctx, user, file, 2649, 2820, time.Millisecond)
+				note(err)
+			}(k)
+		}
+		for k := 0; k < 3; k++ {
+			wg.Add(1)
+			go func() { defer wg.Done(); note(st.UnmarkWatched(ctx, user, file...)) }()
+		}
+		wg.Wait()
+	}
+	if len(failed) > 0 {
+		t.Errorf("writes failed: %v", failed)
 	}
 }
 
