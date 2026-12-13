@@ -549,6 +549,47 @@ func TestAnAccountHasFourCastSessionsAtMost(t *testing.T) {
 	}
 }
 
+// Passes of one account traded at once, on two pods with a pool each, leave
+// it 4 live sessions, every round.
+func TestCastTradesAtOnceLeaveFourSessions(t *testing.T) {
+	cw := newCastWorld(t)
+	second, err := store.New(context.Background(), cw.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(second.Close)
+	pods := []http.Handler{cw.router(t), cw.routerOn(t, second, cw.up.URL, cw.up.URL)}
+	for round := range 3 {
+		user := "sender-" + strconv.Itoa(round)
+		sender := bearerWith(t, cw.is, user, nil)
+		var passes []string
+		for range 8 {
+			passes = append(passes, mintCastPass(t, pods[0], sender, "film"))
+		}
+		codes := make([]int, len(passes))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i, p := range passes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				codes[i] = tradeCastPass(pods[i%2], p).Code
+			}()
+		}
+		close(start)
+		wg.Wait()
+		for i, c := range codes {
+			if c != http.StatusCreated {
+				t.Errorf("round %d, trade %d: %d", round, i, c)
+			}
+		}
+		if n := cw.count(t, `SELECT count(*) FROM cast_sessions WHERE user_id = $1 AND ended_at IS NULL`, user); n != store.CastSessionsLive {
+			t.Errorf("round %d: %d live sessions, want %d", round, n, store.CastSessionsLive)
+		}
+	}
+}
+
 // The answers a pass carries go with it to the session when it is traded,
 // and a session's when it ends; the sweep drops those of a pass gone late
 // and of a session run out, and deletes every pass and session made more
