@@ -28,6 +28,14 @@ func fileOf(r *http.Request, st *store.Store, kc *katalog.Client, userID, id str
 	if st == nil || userID == "" {
 		return []string{id}
 	}
+	// A cast session's title has the episodes of its file as they were
+	// named when its pass was made: the TV has no sign-in to ask with.
+	if c := castFrom(r.Context()); c != nil {
+		if c.ItemID == id && len(c.FileIDs) > 0 {
+			return c.FileIDs
+		}
+		return []string{id}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), fileAskTimeout)
 	defer cancel()
 	ids, err := kc.FileEpisodes(ctx, bearerFrom(r), id)

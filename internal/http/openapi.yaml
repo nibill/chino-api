@@ -237,6 +237,184 @@ paths:
             text/plain:
               schema: { type: string, example: database error }
         "503": { $ref: "#/components/responses/AccountBusy" }
+  /v1/me/items/{id}/cast-pass:
+    post:
+      summary: A cast pass for one title, which the phone hands the TV it casts to
+      description: >-
+        A value good once and within 60 seconds, which the TV app trades at
+        POST /v1/cast/session for a session of the signed-in person's for
+        this title alone (14.C5). What the session is served of the title
+        (its detail, subtitles and segments) is asked now, with the
+        person's bearer, and kept with the pass. 10 passes a minute for an
+        account. The server keeps the pass's SHA-256 alone; the pass goes in
+        no address.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ItemID"
+      responses:
+        "201":
+          description: The pass and when it runs out
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cast_pass, item_id, expires_at]
+                properties:
+                  cast_pass: { type: string, pattern: "^cpass_[A-Za-z0-9_-]{43}$" }
+                  item_id: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: cast_pass_account, the account's rights can't be carried by a pass
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "404":
+          description: No such title, or one the person's rating cap does not allow
+        "429":
+          description: cast_pass_limit, 10 passes within the last minute
+          headers:
+            Retry-After: { schema: { type: integer, example: 60 } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "503":
+          description: cast_unavailable, a server without a database; or account busy
+  /v1/cast/session:
+    post:
+      summary: The TV app's session of the sender's, for the cast pass it brings
+      description: >-
+        No sign-in: the body holds the pass. The pass is used by the trade, in
+        one statement, so of two that bring one pass one gets the session.
+        The session is the sender's, for the pass's title alone, until DELETE
+        /v1/cast/session and 6 hours at most; it goes in the header
+        Authorization: Cast <session> of every request after (castSession),
+        to the routes under /v1/cast and to none other. A pass refused for
+        its title, or for the catalog, is not used.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cast_pass]
+              properties:
+                cast_pass: { type: string }
+      responses:
+        "201":
+          description: The session and when it ends at the latest
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cast_session, item_id, expires_at]
+                properties:
+                  cast_session: { type: string, pattern: "^csess_[A-Za-z0-9_-]{43}$" }
+                  item_id: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "400":
+          description: cast_pass_missing, the body is no JSON object with a cast_pass
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "401":
+          description: cast_pass_unknown, no such pass was made; or account_deleted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "403":
+          description: title_not_allowed, the title is rated above the sender's cap since the pass was made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "409":
+          description: cast_pass_used, the pass was used before
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "410":
+          description: cast_pass_expired, the pass is older than 60 seconds
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "502":
+          description: catalog_unavailable, the catalog could not say what the sender's cap allows
+    get:
+      summary: The session's title and end
+      security: [{ castSession: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  item_id: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/CastSessionRefused" }
+    delete:
+      summary: Casting stopped, the session ends
+      security: [{ castSession: [] }]
+      responses:
+        "204":
+          description: Ended; the session opens nothing after it
+        "401": { $ref: "#/components/responses/CastSessionRefused" }
+  /v1/cast/items/{id}:
+    get:
+      summary: The session's title's detail
+      description: >-
+        As GET /v1/items/{id} answered the sender when the pass was made, its
+        addresses under /v1/cast, without its extras. Under /v1/cast/items/{id}
+        are also /subtitles and /segments (as the sender was answered them),
+        /progress (GET and POST, the sender's, with the body and rules of
+        /v1/items/{id}/progress, written for every episode of the title's
+        file), /poster, /backdrop and every route of /v1/items/{id}/play/ but
+        prewarm; /v1/cast/play/subs/{id}.vtt and .ass and
+        /v1/cast/play/fonts/{id}.{ext} serve the title's subtitles and fonts,
+        and POST /v1/cast/play/events takes the playback events. Another
+        title, subtitle or font is 403 cast_other_title; a title the sender's
+        cap does not allow (any more) is 404.
+      security: [{ castSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ItemID"
+      responses:
+        "200":
+          description: OK
+        "401": { $ref: "#/components/responses/CastSessionRefused" }
+        "403":
+          description: cast_other_title, the session is for another title
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
+        "404":
+          description: A title the sender's rating cap does not allow
+  /v1/cast/items/{id}/play/master.m3u8:
+    get:
+      summary: The session's title's HLS master, for the client's caps and q
+      description: >-
+        As /v1/items/{id}/play/master.m3u8. Its addresses are relative, under
+        /v1/cast/items/{id}/play/, and carry no credential: the session's
+        header goes on every request of the player. A ?stream= or ?token= the
+        TV sends is not passed on.
+      security: [{ castSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ItemID"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/CastSessionRefused" }
+        "403":
+          description: cast_other_title, the session is for another title
+        "404":
+          description: A title the sender's rating cap does not allow
   /v1/me/settings:
     get:
       summary: The settings the signed-in person's account keeps
@@ -1986,6 +2164,14 @@ components:
           example: { error: account_deleted, detail: "the account's deletion has begun: nothing more is kept for it" }
         text/plain:
           schema: { type: string, example: "missing bearer token: this route takes none in the URL" }
+    CastSessionRefused:
+      description: >-
+        cast_session_missing, no Authorization: Cast <session>; or
+        cast_session_invalid, a session that ended, ran out or was never
+        made
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/CastCode" }
     Unauthorized:
       description: >-
         No bearer, or one that is not valid, as plain text; or account_deleted,
@@ -2638,6 +2824,19 @@ components:
       properties:
         error: { type: string, enum: [deletion_not_kept] }
         detail: { type: string }
+    CastCode:
+      type: object
+      required: [error, detail]
+      description: >-
+        ADR-0023, part 4: a refusal of a cast route, a code and a line of
+        English the TV app hands the phone to show under details.
+      properties:
+        error:
+          type: string
+          enum: [cast_pass_missing, cast_pass_unknown, cast_pass_used, cast_pass_expired, title_not_allowed,
+            cast_pass_limit, cast_pass_account, cast_unavailable, cast_session_missing, cast_session_invalid,
+            cast_other_title, catalog_unavailable, account_deleted]
+        detail: { type: string }
     AccountDeleted:
       type: object
       required: [error, detail]
@@ -2661,3 +2860,10 @@ components:
         person's libraries, highest quality and rating cap as their bearer
         says them, a mark for each they have (;libraries=, ;max_height=, then
         ;max_rating=), signed with the rest
+    castSession:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: >
+        "Cast " and a cast session from POST /api/v1/cast/session: the
+        sender's, for one title, opening the routes under /api/v1/cast alone

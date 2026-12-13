@@ -7,6 +7,10 @@ import (
 
 const jwtSample = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJl"
 
+// castSample is the 43 characters of a cast pass's or session's value after
+// its prefix.
+const castSample = "Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eHF1dXg"
+
 func TestText(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{"a backdrop with the bearer",
@@ -31,7 +35,12 @@ func TestText(t *testing.T) {
 			"upstream said 401 to Authorization: Bearer REDACTED"},
 		{"a bare JWT", "token rejected: " + jwtSample + " (expired)", "token rejected: REDACTED (expired)"},
 		{"a JWT in a path", "/debug/" + jwtSample + "/x", "/debug/REDACTED/x"},
+		{"a cast pass in a body", `{"cast_pass":"cpass_` + castSample + `"}`, `{"cast_pass":"REDACTED"}`},
+		{"a cast session in an address", "/x?session=csess_" + castSample + "&q=1", "/x?session=REDACTED&q=1"},
+		{"a cast session's header quoted", "Authorization: Cast csess_" + castSample, "Authorization: Cast REDACTED"},
+		{"a Cast header of another value", "Authorization: Cast abcdefghijklmnopqrstuvwxyz", "Authorization: Cast REDACTED"},
 		// Left alone.
+		{"casting in prose", "the cast and crew; cast to the TV; cpass_short", "the cast and crew; cast to the TV; cpass_short"},
 		{"look-alike names", "/x?upstream=a&streams=b&stream_id=c&tokens=d&tokenize=e",
 			"/x?upstream=a&streams=b&stream_id=c&tokens=d&tokenize=e"},
 		{"a search for the word", "/api/v1/items?q=token%20ring&type=movie", "/api/v1/items?q=token%20ring&type=movie"},

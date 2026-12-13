@@ -264,6 +264,11 @@ func titleRoutes(t *testing.T, h http.Handler) [][2]string {
 		if method == http.MethodOptions {
 			return nil
 		}
+		// A cast session's routes take neither a bearer nor a stream token:
+		// TestACastSessionIsHeldToTheSendersCap holds them to the cap.
+		if strings.HasPrefix(route, "/api/v1/cast/") {
+			return nil
+		}
 		if (strings.Contains(route, "{id}") || strings.Contains(route, "{itemId}")) && !strings.HasPrefix(route, "/api/v1/people/") {
 			out = append(out, [2]string{method, route})
 		}
@@ -448,6 +453,14 @@ const testDatabase = "CHINO_API_TEST_DATABASE_URL"
 // database testDatabase names, dropped when the test ends.
 func testStore(t *testing.T) *store.Store {
 	t.Helper()
+	st, _ := testStoreAt(t)
+	return st
+}
+
+// testStoreAt is testStore and the address of its schema, for a test that
+// reads or ages its rows itself.
+func testStoreAt(t *testing.T) (*store.Store, string) {
+	t.Helper()
 	dsn := os.Getenv(testDatabase)
 	if dsn == "" {
 		if os.Getenv("CI") != "" {
@@ -491,7 +504,7 @@ func testStore(t *testing.T) *store.Store {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return st
+	return st, u.String()
 }
 
 // The lists a viewer keeps (watchlists and their counts, the default

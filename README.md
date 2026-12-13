@@ -47,6 +47,8 @@ and rendered from `internal/http/openapi.yaml`. Highlights:
 | `GET /api/v1/play/fonts/{id}.{ext}` | bearer JWT or stream token | a font of the package, for a player that draws styled subtitles |
 | `GET /api/v1/subtitles/languages` | bearer JWT | the instance's subtitle languages, from katalog-manager, kept 5 minutes ([below](#subtitle-languages)) |
 | `POST /api/v1/play/events` | bearer JWT or stream token | playback telemetry (the stream token for `sendBeacon`) |
+| `POST /api/v1/me/items/{id}/cast-pass` | bearer JWT | a cast pass for one title, good once and for 60 seconds, which the phone hands the TV it casts to ([below](#casting-to-the-tv-app)) |
+| `POST /api/v1/cast/session` | a cast pass, in the body | the TV's session of the sender's for that title alone; the routes under `/api/v1/cast/` take it ([below](#casting-to-the-tv-app)) |
 | `GET /api/v1/events` | bearer JWT or stream token | live catalog notifications (SSE) |
 | `GET /api/v1/notices` | bearer JWT | what addons told the signed-in person, from portal-api — best effort ([below](#notices)) |
 | `POST /api/v1/notices/{noticeId}/read` · `POST /api/v1/notices/read-all` · `DELETE /api/v1/notices/{noticeId}` | bearer JWT | one notice read, all read, one deleted — forwarded to portal-api |
@@ -729,6 +731,165 @@ chino-stream and katalog-manager check it with the same key,
 `zaentrum-stream-signing`). A service started without it makes a key of its
 own and logs a warning: its tokens then fail on every other pod and after each
 restart.
+
+### Casting to the TV app
+
+The phone casts a title to the Android TV app, and the TV plays it as the
+person on the phone, with nobody signed in on the TV (spec change 14.C5,
+section 14.6 of the casting chapter). Two values do it, neither of them a
+sign-in:
+
+- a **cast pass**, which the signed-in phone asks for, for one title, and
+  hands the TV with the request to start: good once, within 60 seconds;
+- a **cast session**, which the TV gets for the pass: the sender's, for that
+  title alone, until the TV says casting stopped, 6 hours at most.
+
+Each is `cpass_` or `csess_` and 43 characters of base64url (32 random
+bytes). The server keeps only their SHA-256. Neither goes in an address: the
+pass goes in a body, the session in the header `Authorization: Cast
+<session>`. A client keeps both out of its logs. An account gets 10 passes a
+minute.
+
+**What a session opens** is the routes under `/api/v1/cast/`, and nothing
+else:
+
+- no route outside them takes it, as a header, a `?stream=` or a `?token=`;
+- no bearer and no stream token opens them;
+- each route of a title is held to the session's title (`403
+  cast_other_title` for another) and to the sender's age-rating cap, as the
+  sender's own requests are (`404` once the title is rated above it).
+
+| Route | What |
+|---|---|
+| `GET /api/v1/cast/session` | the session's title and end |
+| `DELETE /api/v1/cast/session` | casting stopped: the session ends |
+| `GET /api/v1/cast/items/{id}` | the title's detail, as the sender was answered it when the pass was made, without its extras |
+| `GET /api/v1/cast/items/{id}/subtitles` | its subtitles, styled originals and fonts, at their addresses under `/api/v1/cast/play/` |
+| `GET /api/v1/cast/items/{id}/segments` | its intro, recap and credits |
+| `GET` · `POST /api/v1/cast/items/{id}/progress` | the sender's resume point; the sender's position written back, with the body and rules of `/api/v1/items/{id}/progress` |
+| `POST /api/v1/cast/play/events` | the playback events, as `/api/v1/play/events` |
+| `GET /api/v1/cast/items/{id}/poster` · `/backdrop` | its artwork |
+| `GET /api/v1/cast/items/{id}/play/…` | its streams: `info`, `master.m3u8`, and every rendition, segment, trickplay and embedded subtitle the master names, as under `/api/v1/items/{id}/play/` |
+| `GET /api/v1/cast/play/subs/{id}.vtt` · `.ass`, `GET /api/v1/cast/play/fonts/{id}.{ext}` | the title's subtitles and fonts |
+
+The session sends `Authorization: Cast <session>` on every one of these
+requests, the player's segment requests among them. The addresses in the
+playlists are relative, so they stay under `/api/v1/cast/`. They carry no
+credential: the server takes the TV's `?stream=` and `?token=` off a request
+before it goes on.
+
+**A file that holds several episodes.** The position the session writes is
+written for every episode of the title's file, as the sender's own write is.
+The session reads and plays only its title. The next episode is another
+title: the phone casts it with a new pass.
+
+**Example: the phone asks for a pass.** Signed in, for the title it casts:
+
+```http
+POST /api/v1/me/items/2b0c…/cast-pass
+Authorization: Bearer <the phone's access token>
+```
+
+```http
+HTTP/1.1 201 Created
+Cache-Control: no-store
+Content-Type: application/json
+
+{"cast_pass":"cpass_q3V…","item_id":"2b0c…","expires_at":"2026-12-13T20:01:00Z"}
+```
+
+The title is checked as on every route of one title: `404` (plain text "not
+found") for a title there is not and for one above the sender's cap, one
+answer for both. The other answers:
+
+- `429 cast_pass_limit` with `Retry-After: 60` past 10 passes a minute;
+- `403 cast_pass_account` for an account whose rights a pass can't carry;
+- `401 account_deleted`;
+- `503 cast_unavailable` on a server without a database.
+
+**Example: the TV brings the pass**, with no sign-in:
+
+```http
+POST /api/v1/cast/session
+Content-Type: application/json
+
+{"cast_pass":"cpass_q3V…"}
+```
+
+```http
+HTTP/1.1 201 Created
+Cache-Control: no-store
+Content-Type: application/json
+
+{"cast_session":"csess_Hk2…","item_id":"2b0c…","expires_at":"2026-12-14T02:00:00Z"}
+```
+
+Of two TVs that bring one pass at once, one gets the session. A refused pass
+is answered with a code and a detail the TV hands the phone, to show under
+**details** (section 14.5):
+
+| Status | `error` | When |
+|---|---|---|
+| `400` | `cast_pass_missing` | the body is no JSON object with a `cast_pass` |
+| `401` | `cast_pass_unknown` | no such pass was made, or it was cleared: a day after it was made, at the account's next pass |
+| `409` | `cast_pass_used` | the pass was used before |
+| `410` | `cast_pass_expired` | the pass is older than 60 seconds |
+| `403` | `title_not_allowed` | the title is rated above the sender's cap since the pass was made; the pass is not used by it |
+| `401` | `account_deleted` | the sender's account is being deleted |
+| `502` | `catalog_unavailable` | the catalog could not say what the cap allows; the pass is not used by it |
+
+For example `{"error":"cast_pass_used","detail":"the cast pass was used
+before"}`.
+
+**Example: the TV plays.** Every request of the session carries its
+header:
+
+```http
+GET /api/v1/cast/items/2b0c…/play/master.m3u8?caps=hevc,eac3&q=high
+Authorization: Cast csess_Hk2…
+```
+
+The answer is the master the sender would get for those `caps`. For a
+session that ended, ran out or was never made, every route answers `401
+cast_session_invalid`, and `401 cast_session_missing` for a request without
+the header. The TV then forgets the session.
+
+**Example: the TV writes the position back.**
+
+```http
+POST /api/v1/cast/items/2b0c…/progress
+Authorization: Cast csess_Hk2…
+Content-Type: application/json
+
+{"position_sec":1312,"duration_sec":6120}
+```
+
+`204`. It is the sender's position, written as theirs: a finished end marks
+the title watched.
+
+**Example: casting stops.**
+
+```http
+DELETE /api/v1/cast/session
+Authorization: Cast csess_Hk2…
+```
+
+`204`. The session opens nothing after it.
+
+**Upstream.** chino-stream and katalog-manager know no cast session. A
+session's media request goes to them with an upstream pass of chino-api's in
+its `?stream=`, signed with `STREAM_SIGNING_KEY` like a stream token:
+
+- it is the sender's, with `;cast=<session number>` after the account's id
+  and the sender's rights after that;
+- it runs out with the session, and is the same for every request of one
+  session;
+- chino-api takes no such pass on its own routes;
+- chino-stream copies it into the addresses of every playlist it serves, and
+  chino-api takes it out of each text answer before the answer goes to the
+  TV.
+
+The TV never holds a credential that opens more than its title.
 
 ### When something fails
 

@@ -131,36 +131,52 @@ func (s *Signer) MintCapped(userID string, maxRating int, ttl time.Duration) (to
 // each; more than MaxPassLibraries are ErrPassLibraries, and no token. So no
 // pass is longer than MaxPassLength.
 func (s *Signer) MintPass(userID string, r Rights, ttl time.Duration) (token string, exp time.Time, err error) {
+	user, err := passUser(userID, r)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	token, exp = s.mint(user, ttl)
+	return token, exp, nil
+}
+
+// passUser is the user part of a pass of userID, a person with the rights r:
+// userID and the marks of r, or the error MintPass refuses it with.
+func passUser(userID string, r Rights) (string, error) {
 	if strings.ContainsAny(userID, ";|") || len(userID) > MaxSubject {
-		return "", time.Time{}, ErrPassSubject
+		return "", ErrPassSubject
 	}
 	if r.Libraries != nil {
 		ids := make([]string, 0, len(r.Libraries))
 		for _, id := range r.Libraries {
 			if !libraryID.MatchString(id) {
-				return "", time.Time{}, errors.New("no stream token for a library id that is none")
+				return "", errors.New("no stream token for a library id that is none")
 			}
 			if !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
 		}
 		if len(ids) > MaxPassLibraries {
-			return "", time.Time{}, ErrPassLibraries
+			return "", ErrPassLibraries
 		}
 		r.Libraries = ids
 	}
-	token, exp = s.mint(userID+passMarks(r), ttl)
-	return token, exp, nil
+	return userID + passMarks(r), nil
 }
 
 func (s *Signer) mint(userID string, ttl time.Duration) (token string, exp time.Time) {
 	exp = time.Now().Add(ttl)
+	return s.mintUntil(userID, exp), exp
+}
+
+// mintUntil is the pass of the user part userID that runs out at exp, to the
+// second.
+func (s *Signer) mintUntil(userID string, exp time.Time) string {
 	payload := base64.RawURLEncoding.EncodeToString(
 		[]byte(userID + "|" + strconv.FormatInt(exp.Unix(), 10)))
 	mac := hmac.New(sha256.New, s.key)
 	mac.Write([]byte(payload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return payload + "." + sig, exp
+	return payload + "." + sig
 }
 
 // Verify checks the token's signature and expiry, returning the
@@ -190,6 +206,13 @@ func (s *Signer) VerifyPass(token string) (userID string, r Rights, err error) {
 		return "", Rights{}, err
 	}
 	userID, r = splitMarks(userID)
+	// No pass is minted for an account's id that holds a ";": one that is
+	// left with one after its marks is a cast session's upstream pass
+	// (MintCast), or of a mark this chino-api does not know, and opens
+	// nothing here.
+	if strings.ContainsRune(userID, ';') {
+		return "", Rights{}, errors.New("a pass that is not a stream pass")
+	}
 	one := 1
 	r.FromPass, r.NoDownloads, r.MaxStreams = true, true, &one
 	return userID, r, nil

@@ -98,6 +98,10 @@ func (s *Store) deleteUserData(ctx context.Context, userID string, lockToo bool)
 		{&d.Deleted.Likes, `DELETE FROM likes WHERE user_id = $1`},
 		{&d.Deleted.LegacyWatchlist, `DELETE FROM watchlist WHERE user_id = $1`},
 		{&d.Deleted.Settings, `DELETE FROM account_settings WHERE user_id = $1`},
+		// The account's cast passes and cast sessions (cast.go), which the
+		// answer does not count: a session deleted ends with it.
+		{new(int64), `DELETE FROM cast_passes WHERE user_id = $1`},
+		{new(int64), `DELETE FROM cast_sessions WHERE user_id = $1`},
 	}
 	if lockToo {
 		// The account's code and the counts of its wrong tries (lock.go),

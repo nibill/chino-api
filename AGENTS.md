@@ -39,8 +39,8 @@ throwaway PostgreSQL 16 for the tests that need one. The tests
 of what chino-api keeps (progress, watched, finished titles, Continue
 Watching, account deletion and the writes refused after it, a capped viewer's
 lists, the account's settings, a database error's answer, lists by kind, a
-report joining its GitLab issue, a report's tracker, the account lock: 76 of
-the 271) need a
+report joining its GitLab issue, a report's tracker, the account lock, cast
+passes and sessions: 91 of the 288) need a
 PostgreSQL in which they may create and drop schemas, named by
 `CHINO_API_TEST_DATABASE_URL`; each works in a schema of its own and drops it.
 Without it they are skipped, and where `CI` is set (GitHub's runners set it)
@@ -114,4 +114,8 @@ inside its cluster ([how it is deployed](https://github.com/zaentrum/zaentrum/bl
   store's codes and the lists' `kind` and `include`, and one that its
   `AppConfig` has the fields `/api/config` answers, `features` among them,
   and no other.
+- Casting (`/api/v1/cast/`): the upstream is a fake that copies the query
+  into its playlists as chino-stream does; that a real chino-stream's every
+  answer is cleaned of the upstream pass, and that the Android TV app's
+  player sends the `Cast` header on its segment requests, are unchecked.
 - The process's start (`cmd/server`) has no test.

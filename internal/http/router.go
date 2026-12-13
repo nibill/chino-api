@@ -126,6 +126,10 @@ func NewRouter(cfg config.Config, st *store.Store, events *eventsse.Broker) (htt
 			// uses on <video src> URLs so OIDC silent-renew can't
 			// kill the in-flight ffmpeg transcode by rotating the URL.
 			r.Post("/me/stream-token", postStreamToken(signer, st))
+			// A cast pass for one title, which the phone hands the TV app
+			// it casts to: good once and for 60 seconds, traded there for
+			// a session of the person's for that title alone (cast.go).
+			r.With(title).Post("/me/items/{id}/cast-pass", postCastPass(st, kc, streamKC, signer))
 			// Which of the titles a client keeps the viewer may watch now,
 			// in one request: the phone deletes the downloads of the others
 			// (available.go).
@@ -239,6 +243,12 @@ func NewRouter(cfg config.Config, st *store.Store, events *eventsse.Broker) (htt
 			r.With(bearerInHeader).Get("/admin/accounts/{sub}/lock", getAccountLock(st, admin))
 			r.With(bearerInHeader).Delete("/admin/accounts/{sub}/lock", deleteAccountLock(st, admin))
 		})
+
+		// A cast session's routes, under /cast (cast.go): the trade of a
+		// cast pass, and what the session opens of its title, with its
+		// credential in "Authorization: Cast <session>". No bearer and no
+		// stream token opens them, and the session opens nothing else.
+		castRoutes(r, st, kc, streamKC, signer, g)
 
 		// Live catalog stream (SSE), in its OWN group — the default
 		// group's 2-minute timeout would sever long-lived streams (the
@@ -670,22 +680,31 @@ func subtitlesList(kc *katalog.Client) http.HandlerFunc {
 			http.Error(w, "item not found", http.StatusNotFound)
 			return
 		}
-		subs := make([]katalog.Subtitle, 0, len(it.Subtitles))
-		for _, s := range it.Subtitles {
-			subs = append(subs, sidecarEntry(s))
-		}
+		subs, fonts := subtitlesOf(it)
 		out := map[string]any{"subtitles": subs}
-		// The fonts the styled originals are drawn with: only beside one, so
-		// a title without them is listed as before.
-		if len(it.Fonts) > 0 && slices.ContainsFunc(subs, func(s katalog.Subtitle) bool { return s.Styled != nil }) {
-			fonts := make([]katalog.Font, 0, len(it.Fonts))
-			for _, f := range it.Fonts {
-				fonts = append(fonts, fontEntry(f))
-			}
+		if fonts != nil {
 			out["fonts"] = fonts
 		}
 		writeJSON(w, http.StatusOK, out)
 	}
+}
+
+// subtitlesOf are the subtitles of it as subtitlesList answers them, and
+// the fonts the styled originals are drawn with: only beside one (nil
+// otherwise), so a title without them is listed as before.
+func subtitlesOf(it *katalog.Item) ([]katalog.Subtitle, []katalog.Font) {
+	subs := make([]katalog.Subtitle, 0, len(it.Subtitles))
+	for _, s := range it.Subtitles {
+		subs = append(subs, sidecarEntry(s))
+	}
+	if len(it.Fonts) == 0 || !slices.ContainsFunc(subs, func(s katalog.Subtitle) bool { return s.Styled != nil }) {
+		return subs, nil
+	}
+	fonts := make([]katalog.Font, 0, len(it.Fonts))
+	for _, f := range it.Fonts {
+		fonts = append(fonts, fontEntry(f))
+	}
+	return subs, fonts
 }
 
 // sidecarEntry is a subtitle as the list gives it: with its URL, and with

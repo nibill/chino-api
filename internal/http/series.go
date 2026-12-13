@@ -272,8 +272,7 @@ func episodeIDs(eps []katalog.Item) []string {
 func itemSegments(kc, streamKC *katalog.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
-		bearer := bearerFrom(r)
-		segs, err := kc.ListSegments(r.Context(), bearer, id)
+		segs, err := segmentsOf(r.Context(), kc, streamKC, bearerFrom(r), id)
 		if err != nil {
 			catalogFailed(w, r, err)
 			return
@@ -282,23 +281,40 @@ func itemSegments(kc, streamKC *katalog.Client) http.HandlerFunc {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		if durMs := streamKC.PlayInfoDurationMs(r.Context(), bearer, id); durMs > 0 {
-			clamped := make([]katalog.Segment, 0, len(segs))
-			for _, s := range segs {
-				if s.StartMs >= durMs {
-					continue
-				}
-				if s.EndMs > durMs {
-					s.EndMs = durMs
-				}
-				clamped = append(clamped, s)
+		writeJSON(w, http.StatusOK, segmentsAnswer(id, segs))
+	}
+}
+
+// segmentsOf are the segments of the item id as itemSegments answers them,
+// clamped to the packaged content's duration; nil where katalog-api has no
+// such item for bearer.
+func segmentsOf(ctx context.Context, kc, streamKC *katalog.Client, bearer, id string) ([]katalog.Segment, error) {
+	segs, err := kc.ListSegments(ctx, bearer, id)
+	if err != nil || segs == nil {
+		return segs, err
+	}
+	if durMs := streamKC.PlayInfoDurationMs(ctx, bearer, id); durMs > 0 {
+		clamped := make([]katalog.Segment, 0, len(segs))
+		for _, s := range segs {
+			if s.StartMs >= durMs {
+				continue
 			}
-			segs = clamped
+			if s.EndMs > durMs {
+				s.EndMs = durMs
+			}
+			clamped = append(clamped, s)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"item_id":  id,
-			"segments": segs,
-			"count":    len(segs),
-		})
+		segs = clamped
+	}
+	return segs, nil
+}
+
+// segmentsAnswer is itemSegments' answer of the segments segs of the item
+// id.
+func segmentsAnswer(id string, segs []katalog.Segment) map[string]any {
+	return map[string]any{
+		"item_id":  id,
+		"segments": segs,
+		"count":    len(segs),
 	}
 }

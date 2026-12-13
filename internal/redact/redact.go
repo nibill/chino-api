@@ -30,14 +30,22 @@ var (
 	bearer = regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}`)
 	// jwt matches a bare JWT (header.payload.signature) anywhere else.
 	jwt = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
+	// castScheme matches the value of an "Authorization: Cast <session>"
+	// quoted in text, and cast a cast pass's or a cast session's value
+	// anywhere (cpass_ or csess_ and 43 characters of base64url).
+	castScheme = regexp.MustCompile(`(?i)(\bcast\s+)[A-Za-z0-9._~+/=-]{16,}`)
+	cast       = regexp.MustCompile(`\bc(?:pass|sess)_[A-Za-z0-9_-]{16,}`)
 )
 
 // Text returns s with every credential it recognises replaced by Redacted:
-// the value of a credential query parameter, a "Bearer <token>", a bare
-// JWT. Everything else is left as it is.
+// the value of a credential query parameter, a "Bearer <token>", a cast
+// pass or session and a "Cast <session>", a bare JWT. Everything else is
+// left as it is.
 func Text(s string) string {
 	s = credentialParam.ReplaceAllString(s, "${1}"+Redacted)
 	s = bearer.ReplaceAllString(s, "${1}"+Redacted)
+	s = cast.ReplaceAllString(s, Redacted)
+	s = castScheme.ReplaceAllString(s, "${1}"+Redacted)
 	return jwt.ReplaceAllString(s, Redacted)
 }
 
