@@ -48,6 +48,7 @@ and rendered from `internal/http/openapi.yaml`. Highlights:
 | `GET /api/v1/subtitles/languages` | bearer JWT | the instance's subtitle languages, from katalog-manager, kept 5 minutes ([below](#subtitle-languages)) |
 | `POST /api/v1/play/events` | bearer JWT or stream token | playback telemetry (the stream token for `sendBeacon`) |
 | `POST /api/v1/me/items/{id}/cast-pass` | bearer JWT | a cast pass for one title, good once and for 60 seconds, which the phone hands the TV it casts to ([below](#casting-to-the-tv-app)) |
+| `DELETE /api/v1/me/cast-sessions` | bearer JWT | the phone stops casting: every cast session of the person's ends, or with `?item={id}` those of one title ([below](#casting-to-the-tv-app)) |
 | `POST /api/v1/cast/session` | a cast pass, in the body | the TV's session of the sender's for that title alone; the routes under `/api/v1/cast/` take it ([below](#casting-to-the-tv-app)) |
 | `GET /api/v1/events` | bearer JWT or stream token | live catalog notifications (SSE) |
 | `GET /api/v1/notices` | bearer JWT | what addons told the signed-in person, from portal-api — best effort ([below](#notices)) |
@@ -742,13 +743,22 @@ sign-in:
 - a **cast pass**, which the signed-in phone asks for, for one title, and
   hands the TV with the request to start: good once, within 60 seconds;
 - a **cast session**, which the TV gets for the pass: the sender's, for that
-  title alone, until the TV says casting stopped, 6 hours at most.
+  title alone, until the TV or the phone says casting stopped, 6 hours at
+  most.
 
 Each is `cpass_` or `csess_` and 43 characters of base64url (32 random
 bytes). The server keeps only their SHA-256. Neither goes in an address: the
 pass goes in a body, the session in the header `Authorization: Cast
-<session>`. A client keeps both out of its logs. An account gets 10 passes a
-minute.
+<session>`. A client keeps both out of its logs.
+
+The numbers:
+
+- an account gets 10 passes a minute;
+- an account has 4 sessions at most that have not ended: a pass traded
+  beyond them ends the oldest;
+- a pass and a session are kept a day after they were made, then deleted
+  (at the server's start and hourly); what a pass carries of its title goes
+  when it is used or late, what a session carries when it ends or runs out.
 
 **What a session opens** is the routes under `/api/v1/cast/`, and nothing
 else:
@@ -831,8 +841,8 @@ is answered with a code and a detail the TV hands the phone, to show under
 | Status | `error` | When |
 |---|---|---|
 | `400` | `cast_pass_missing` | the body is no JSON object with a `cast_pass` |
-| `401` | `cast_pass_unknown` | no such pass was made, or it was cleared: a day after it was made, at the account's next pass |
-| `409` | `cast_pass_used` | the pass was used before |
+| `401` | `cast_pass_unknown` | no such pass was made, or it was deleted, a day after it was made |
+| `409` | `cast_pass_used` | the pass was used before, or the phone stopped casting before it was brought |
 | `410` | `cast_pass_expired` | the pass is older than 60 seconds |
 | `403` | `title_not_allowed` | the title is rated above the sender's cap since the pass was made; the pass is not used by it |
 | `401` | `account_deleted` | the sender's account is being deleted |
@@ -876,18 +886,53 @@ Authorization: Cast csess_Hk2…
 
 `204`. The session opens nothing after it.
 
+**Example: the phone stops the cast.** Signed in, for every session of the
+person's, or with `?item=` for those of one title:
+
+```http
+DELETE /api/v1/me/cast-sessions?item=2b0c…
+Authorization: Bearer <the phone's access token>
+```
+
+`204`. Each of those sessions ends, and a pass for the same not brought yet
+is used up: the TV's next request is `401 cast_session_invalid`. Another
+account's sessions go on.
+
 **Upstream.** chino-stream and katalog-manager know no cast session. A
 session's media request goes to them with an upstream pass of chino-api's in
 its `?stream=`, signed with `STREAM_SIGNING_KEY` like a stream token:
 
 - it is the sender's, with `;cast=<session number>` after the account's id
   and the sender's rights after that;
-- it runs out with the session, and is the same for every request of one
-  session;
+- it is minted for a window of 5 minutes and runs out at the end of the
+  window after it (5 to 10 minutes), or with the session where that is
+  sooner: every request of a session within one window has the same pass,
+  and a session that ended gets none, so the last one runs out within 10
+  minutes;
 - chino-api takes no such pass on its own routes;
 - chino-stream copies it into the addresses of every playlist it serves, and
-  chino-api takes it out of each text answer before the answer goes to the
-  TV.
+  chino-api takes it out of each answer before the answer goes to the TV.
+
+The cleaning fails closed:
+
+- only a video's, an audio track's (not a playlist's), a picture's or a
+  font's bytes go to the TV as they come; every other answer is held (8 MiB
+  at most) and cleaned, whatever its type, and one of no type too;
+- the TV's `Range` goes upstream only on the routes of bytes (the segments,
+  the init segments, the progressive `play`, the pictures, the fonts), never
+  on a playlist, `info` or a subtitle; `If-Range` goes upstream on none;
+- an answer that would have to be cleaned and is a part (`206`, a
+  `Content-Range`, `multipart/byteranges`), compressed or longer than what is
+  held is answered `502`, and nothing of it goes to the TV;
+- the path parameters that go upstream take only the shapes chino-stream
+  serves: a rung is `high`, `medium`, `low`, `copy`, `video`, `audiocopyN` or
+  `surroundN`, a stream index digits; anything else is `404`, and nothing
+  goes upstream.
+
+Every answer under `/api/v1/cast/` is `Cache-Control: private` (`no-store`
+where it carries a credential), upstream's `public` replaced, and
+`X-Content-Type-Options: nosniff`: the addresses carry no credential, so no
+shared cache may keep them.
 
 The TV never holds a credential that opens more than its title.
 

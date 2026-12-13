@@ -22,9 +22,10 @@ import (
 const castMark = ";cast="
 
 // MintCast is the upstream pass of the cast session id of userID, a person
-// with the rights r, good until exp, the session's end: the same value for
-// every request of the session, so that chino-stream's playlists of one
-// session stay one. ErrPassSubject as MintPass.
+// with the rights r, good until exp: the same value for every exp, so that
+// the requests of a session within one window of chino-api's
+// (internal/http, castPassUntil) go upstream with one pass. ErrPassSubject
+// as MintPass.
 func (s *Signer) MintCast(userID string, id int64, r Rights, exp time.Time) (string, error) {
 	user, err := passUser(userID, r)
 	if err != nil {

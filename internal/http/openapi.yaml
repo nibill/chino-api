@@ -246,8 +246,8 @@ paths:
         this title alone (14.C5). What the session is served of the title
         (its detail, subtitles and segments) is asked now, with the
         person's bearer, and kept with the pass. 10 passes a minute for an
-        account. The server keeps the pass's SHA-256 alone; the pass goes in
-        no address.
+        account, counted before the catalog is asked. The server keeps the
+        pass's SHA-256 alone; the pass goes in no address.
       security: [{ bearerAuth: [] }]
       parameters:
         - $ref: "#/components/parameters/ItemID"
@@ -282,6 +282,30 @@ paths:
               schema: { $ref: "#/components/schemas/CastCode" }
         "503":
           description: cast_unavailable, a server without a database; or account busy
+  /v1/me/cast-sessions:
+    delete:
+      summary: The phone stops casting, the person's cast sessions end
+      description: >-
+        Every cast session of the signed-in person's that has not ended ends,
+        or with ?item= those of that title alone, and a pass of the same that
+        no TV has brought yet is used up (409 cast_pass_used at the trade).
+        The TV's next request is 401 cast_session_invalid. Another account's
+        sessions go on.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: item
+          in: query
+          required: false
+          description: The title whose sessions end; every title's without it
+          schema: { type: string }
+      responses:
+        "204":
+          description: Ended
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503":
+          description: cast_unavailable, a server without a database; or account busy
   /v1/cast/session:
     post:
       summary: The TV app's session of the sender's, for the cast pass it brings
@@ -289,7 +313,9 @@ paths:
         No sign-in: the body holds the pass. The pass is used by the trade, in
         one statement, so of two that bring one pass one gets the session.
         The session is the sender's, for the pass's title alone, until DELETE
-        /v1/cast/session and 6 hours at most; it goes in the header
+        /v1/cast/session or DELETE /v1/me/cast-sessions and 6 hours at most;
+        an account has 4 sessions at most that have not ended, and a trade
+        beyond them ends the oldest. It goes in the header
         Authorization: Cast <session> of every request after (castSession),
         to the routes under /v1/cast and to none other. A pass refused for
         its title, or for the catalog, is not used.
@@ -322,7 +348,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CastCode" }
         "401":
-          description: cast_pass_unknown, no such pass was made; or account_deleted
+          description: cast_pass_unknown, no such pass was made, or it was deleted a day after; or account_deleted
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CastCode" }
@@ -332,7 +358,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CastCode" }
         "409":
-          description: cast_pass_used, the pass was used before
+          description: cast_pass_used, the pass was used before, or the phone stopped casting before it was brought
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CastCode" }
@@ -378,7 +404,12 @@ paths:
         /v1/cast/play/fonts/{id}.{ext} serve the title's subtitles and fonts,
         and POST /v1/cast/play/events takes the playback events. Another
         title, subtitle or font is 403 cast_other_title; a title the sender's
-        cap does not allow (any more) is 404.
+        cap does not allow (any more) is 404. A path parameter that goes
+        upstream takes only the shapes chino-stream serves (a rung high,
+        medium, low, copy, video, audiocopyN or surroundN; a stream index of
+        digits), 404 otherwise. Every answer under /v1/cast is
+        Cache-Control private (no-store where it carries a credential) and
+        X-Content-Type-Options nosniff.
       security: [{ castSession: [] }]
       parameters:
         - $ref: "#/components/parameters/ItemID"
@@ -400,7 +431,10 @@ paths:
         As /v1/items/{id}/play/master.m3u8. Its addresses are relative, under
         /v1/cast/items/{id}/play/, and carry no credential: the session's
         header goes on every request of the player. A ?stream= or ?token= the
-        TV sends is not passed on.
+        TV sends is not passed on, and the Range of a playlist, info or a
+        subtitle neither: the TV gets the whole answer, cleaned of the
+        upstream pass. An answer that would have to be cleaned and comes as
+        a part, compressed or longer than 8 MiB is 502.
       security: [{ castSession: [] }]
       parameters:
         - $ref: "#/components/parameters/ItemID"
@@ -415,6 +449,8 @@ paths:
           description: cast_other_title, the session is for another title
         "404":
           description: A title the sender's rating cap does not allow
+        "502":
+          description: Upstream's answer could not be cleaned whole (a part, compressed, too long), or upstream failed
   /v1/me/settings:
     get:
       summary: The settings the signed-in person's account keeps

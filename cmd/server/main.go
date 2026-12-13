@@ -70,6 +70,7 @@ func main() {
 	defer stop()
 
 	go events.Run(ctx, cfg.KafkaBrokers, cfg.KafkaCertDir, cfg.KafkaTopicPrefix)
+	go sweepCast(ctx, st)
 
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -83,4 +84,26 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+// sweepCast deletes the cast passes and sessions past store.CastKept, at
+// the start and every store.CastSweepEvery until ctx ends; without a
+// database, never.
+func sweepCast(ctx context.Context, st *store.Store) {
+	for {
+		n, err := st.SweepCast(ctx)
+		switch {
+		case errors.Is(err, store.ErrCastNoDatabase):
+			return
+		case err != nil && ctx.Err() == nil:
+			slog.Warn("the sweep of the cast passes and sessions failed", "err", err)
+		case n > 0:
+			slog.Info("cast passes and sessions past their day deleted", "rows", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(store.CastSweepEvery):
+		}
+	}
 }

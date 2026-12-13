@@ -30,10 +30,15 @@ const (
 	// CastPassesPerMinute is how many cast passes an account gets within a
 	// minute: more is ErrCastPassLimit.
 	CastPassesPerMinute = 10
-	// castKept is how long a used or late pass, and an ended session, is
-	// kept: a pass brought again within it is told used or late, not
-	// unknown.
-	castKept = 24 * time.Hour
+	// CastSessionsLive is how many cast sessions an account has that have
+	// not ended: a pass traded beyond them ends the oldest.
+	CastSessionsLive = 4
+	// CastKept is how long a pass and a session are kept after they were
+	// made (SweepCast): a pass brought again within it is told used or late,
+	// not unknown.
+	CastKept = 24 * time.Hour
+	// CastSweepEvery is how often SweepCast runs, besides at the start.
+	CastSweepEvery = time.Hour
 
 	castPassPrefix    = "cpass_"
 	castSessionPrefix = "csess_"
@@ -53,6 +58,8 @@ var (
 	// ErrCastNoDatabase: casting keeps its passes and sessions in the
 	// database, and there is none.
 	ErrCastNoDatabase = errors.New("casting needs the database")
+	// ErrCastSessionGone: the session ended or ran out.
+	ErrCastSessionGone = errors.New("cast session gone")
 )
 
 // CastGrant is what a cast pass, and the session made of it, opens: the
@@ -101,14 +108,44 @@ func castHash(v string) []byte {
 	return h[:]
 }
 
-// castLock serialises the cast passes made for userID within tx.
+// castLock serialises, within a transaction, what is made and ended of
+// userID's casts: the passes counted against CastPassesPerMinute, the
+// sessions against CastSessionsLive.
 const castLock = `SELECT pg_advisory_xact_lock(hashtextextended('cast:' || $1, 0))`
+
+// castRoom is ErrCastPassLimit where userID made CastPassesPerMinute passes
+// within the last minute, in tx, under castLock.
+func castRoom(ctx context.Context, tx pgx.Tx, userID string) error {
+	if _, err := tx.Exec(ctx, castLock, userID); err != nil {
+		return err
+	}
+	var recent int
+	if err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM cast_passes WHERE user_id = $1 AND created_at > now() - interval '1 minute'`,
+		userID).Scan(&recent); err != nil {
+		return err
+	}
+	if recent >= CastPassesPerMinute {
+		return ErrCastPassLimit
+	}
+	return nil
+}
+
+// CastPassRoom is ErrCastPassLimit where userID made CastPassesPerMinute
+// passes within the last minute, ErrAccountDeleted once its deletion has
+// begun: what a mint asks before the work of one, so that a request past the
+// limit costs one query. MintCastPass counts again when it makes the pass.
+func (s *Store) CastPassRoom(ctx context.Context, userID string) error {
+	if s == nil || s.p == nil {
+		return ErrCastNoDatabase
+	}
+	return s.asAccount(ctx, userID, func(tx pgx.Tx) error { return castRoom(ctx, tx, userID) })
+}
 
 // MintCastPass makes a cast pass of userID's for what g opens, and says
 // when it runs out. ErrCastPassLimit where the account made
-// CastPassesPerMinute within the last minute; ErrAccountDeleted once its
-// deletion has begun (asAccount). The account's passes and sessions past
-// castKept are dropped with it.
+// CastPassesPerMinute within the last minute, counted under castLock;
+// ErrAccountDeleted once its deletion has begun (asAccount).
 func (s *Store) MintCastPass(ctx context.Context, userID string, g CastGrant) (string, time.Time, error) {
 	if s == nil || s.p == nil {
 		return "", time.Time{}, ErrCastNoDatabase
@@ -119,27 +156,8 @@ func (s *Store) MintCastPass(ctx context.Context, userID string, g CastGrant) (s
 	}
 	var expires time.Time
 	err = s.asAccount(ctx, userID, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, castLock, userID); err != nil {
+		if err := castRoom(ctx, tx, userID); err != nil {
 			return err
-		}
-		kept := castKept.Seconds()
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM cast_passes WHERE user_id = $1 AND created_at < now() - $2 * interval '1 second'`, userID, kept); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM cast_sessions WHERE user_id = $1
-			   AND (expires_at < now() - $2 * interval '1 second' OR ended_at < now() - $2 * interval '1 second')`, userID, kept); err != nil {
-			return err
-		}
-		var recent int
-		if err := tx.QueryRow(ctx,
-			`SELECT count(*) FROM cast_passes WHERE user_id = $1 AND created_at > now() - interval '1 minute'`,
-			userID).Scan(&recent); err != nil {
-			return err
-		}
-		if recent >= CastPassesPerMinute {
-			return ErrCastPassLimit
 		}
 		return tx.QueryRow(ctx,
 			`INSERT INTO cast_passes (pass_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, answers)
@@ -183,7 +201,9 @@ func (s *Store) CastPassOf(ctx context.Context, pass string) (*CastPass, error) 
 // TradeCastPass uses the pass of the value pass, userID's, and makes the
 // session of it, in one transaction: the pass is used by one statement that
 // takes it only where it is unused and within CastPassTTL, so of two that
-// bring it at once one gets the session and the other ErrCastPassUsed. It
+// bring it at once one gets the session and the other ErrCastPassUsed. The
+// pass's answers go with it to the session; where the account then has more
+// than CastSessionsLive sessions that have not ended, its oldest end. It
 // answers the session's value and the session. ErrCastPassUsed,
 // ErrCastPassExpired or ErrCastPassUnknown where the pass is not to be used
 // (any more); ErrAccountDeleted once the account's deletion has begun.
@@ -198,6 +218,9 @@ func (s *Store) TradeCastPass(ctx context.Context, userID, pass string) (string,
 	hash := castHash(pass)
 	sess := &CastSession{UserID: userID}
 	err = s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, castLock, userID); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx,
 			`UPDATE cast_passes SET used_at = now()
 			 WHERE pass_hash = $1 AND user_id = $2 AND used_at IS NULL
@@ -223,12 +246,24 @@ func (s *Store) TradeCastPass(ctx context.Context, userID, pass string) (string,
 		if err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx,
+		if err := tx.QueryRow(ctx,
 			`INSERT INTO cast_sessions (session_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, answers, expires_at)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + $9 * interval '1 second')
 			 RETURNING id, expires_at::timestamptz`,
 			sessionHash, userID, sess.ItemID, sess.FileIDs, sess.SubtitleIDs, sess.FontIDs, sess.Marks, sess.Answers,
-			CastSessionTTL.Seconds()).Scan(&sess.ID, &sess.ExpiresAt)
+			CastSessionTTL.Seconds()).Scan(&sess.ID, &sess.ExpiresAt); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE cast_passes SET answers = NULL WHERE pass_hash = $1`, hash); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx,
+			`UPDATE cast_sessions SET ended_at = now(), answers = NULL
+			 WHERE id IN (SELECT id FROM cast_sessions
+			              WHERE user_id = $1 AND ended_at IS NULL AND expires_at > now()
+			              ORDER BY id DESC OFFSET $2)`,
+			userID, CastSessionsLive)
+		return err
 	})
 	if err != nil {
 		return "", nil, err
@@ -266,13 +301,17 @@ func (s *Store) CastSessionOf(ctx context.Context, session string) (*CastSession
 }
 
 // CastAnswers are the answers the session id is served of its title, as
-// MintCastPass kept them.
+// MintCastPass kept them; ErrCastSessionGone once it ended or ran out.
 func (s *Store) CastAnswers(ctx context.Context, id int64) ([]byte, error) {
 	if s == nil || s.p == nil {
 		return nil, ErrCastNoDatabase
 	}
 	var answers []byte
-	err := s.p.QueryRow(ctx, `SELECT answers FROM cast_sessions WHERE id = $1`, id).Scan(&answers)
+	err := s.p.QueryRow(ctx,
+		`SELECT answers FROM cast_sessions WHERE id = $1 AND ended_at IS NULL AND expires_at > now()`, id).Scan(&answers)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && answers == nil {
+		return nil, ErrCastSessionGone
+	}
 	return answers, err
 }
 
@@ -281,8 +320,71 @@ func (s *Store) EndCastSession(ctx context.Context, id int64) error {
 	if s == nil || s.p == nil {
 		return ErrCastNoDatabase
 	}
-	_, err := s.p.Exec(ctx, `UPDATE cast_sessions SET ended_at = now() WHERE id = $1 AND ended_at IS NULL`, id)
+	_, err := s.p.Exec(ctx, `UPDATE cast_sessions SET ended_at = now(), answers = NULL WHERE id = $1 AND ended_at IS NULL`, id)
 	return err
+}
+
+// EndCastSessions ends the sessions of userID's that have not ended, those
+// of the title itemID alone where it is not "", and uses up the passes of
+// the same that have not been traded, so that none is traded after it. It
+// answers how many sessions it ended. ErrAccountDeleted once the account's
+// deletion has begun.
+func (s *Store) EndCastSessions(ctx context.Context, userID, itemID string) (int64, error) {
+	if s == nil || s.p == nil {
+		return 0, ErrCastNoDatabase
+	}
+	var ended int64
+	err := s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, castLock, userID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx,
+			`UPDATE cast_sessions SET ended_at = now(), answers = NULL
+			 WHERE user_id = $1 AND ended_at IS NULL AND ($2 = '' OR item_id = $2)`, userID, itemID)
+		if err != nil {
+			return err
+		}
+		ended = tag.RowsAffected()
+		_, err = tx.Exec(ctx,
+			`UPDATE cast_passes SET used_at = now(), answers = NULL
+			 WHERE user_id = $1 AND used_at IS NULL AND ($2 = '' OR item_id = $2)`, userID, itemID)
+		return err
+	})
+	return ended, err
+}
+
+// SweepCast deletes the passes and the sessions made more than CastKept
+// ago, of every account, and drops the answers of the passes that are late
+// and of the sessions that ran out (a used pass's and an ended session's
+// went when it was used or ended). It answers how many rows it deleted.
+// Run at the start and every CastSweepEvery (cmd/server).
+func (s *Store) SweepCast(ctx context.Context) (int64, error) {
+	if s == nil || s.p == nil {
+		return 0, ErrCastNoDatabase
+	}
+	kept, ttl := CastKept.Seconds(), CastPassTTL.Seconds()
+	var deleted int64
+	for _, q := range []string{
+		`DELETE FROM cast_passes WHERE created_at < now() - $1 * interval '1 second'`,
+		`DELETE FROM cast_sessions WHERE created_at < now() - $1 * interval '1 second'`,
+	} {
+		tag, err := s.p.Exec(ctx, q, kept)
+		if err != nil {
+			return deleted, err
+		}
+		deleted += tag.RowsAffected()
+	}
+	if _, err := s.p.Exec(ctx,
+		`UPDATE cast_passes SET answers = NULL
+		 WHERE answers IS NOT NULL AND (used_at IS NOT NULL OR created_at < now() - $1 * interval '1 second')`, ttl); err != nil {
+		return deleted, err
+	}
+	if _, err := s.p.Exec(ctx,
+		`UPDATE cast_sessions SET answers = NULL
+		 WHERE answers IS NOT NULL AND (ended_at IS NOT NULL OR expires_at <= now())`); err != nil {
+		return deleted, err
+	}
+	return deleted, nil
 }
 
 // nonNil is ids, an empty list for none: the columns hold no NULL.

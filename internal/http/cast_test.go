@@ -167,9 +167,11 @@ func newCastUpstream(t *testing.T) *castUpstreamFake {
 			_, _ = io.WriteString(w, "WEBVTT\n\nNOTE asked as ?"+q+"\n")
 		case strings.HasPrefix(p, "/api/artwork/"):
 			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
 			_, _ = io.WriteString(w, "jpeg bytes")
 		default:
 			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Cache-Control", "public, max-age=3600, immutable")
 			_, _ = io.WriteString(w, castSegment)
 		}
 	}))
@@ -211,9 +213,16 @@ func (cw *castWorld) router(t *testing.T) http.Handler {
 // routerTo is router with chino-stream at streamURL.
 func (cw *castWorld) routerTo(t *testing.T, streamURL string) http.Handler {
 	t.Helper()
+	return cw.routerOn(t, cw.st, streamURL, cw.up.URL)
+}
+
+// routerOn is a chino-api of the store st, with chino-stream at streamURL
+// and katalog-manager at artworkURL.
+func (cw *castWorld) routerOn(t *testing.T, st *store.Store, streamURL, artworkURL string) http.Handler {
+	t.Helper()
 	h, err := NewRouter(config.Config{OIDCIssuer: cw.is.URL, OIDCAudience: "chino", OIDCEnabled: true,
-		KatalogBaseURL: cw.kat.URL, StreamBaseURL: streamURL, ArtworkBaseURL: cw.up.URL,
-		StreamSigningKey: signingKey}, cw.st, eventsse.NewBroker())
+		KatalogBaseURL: cw.kat.URL, StreamBaseURL: streamURL, ArtworkBaseURL: artworkURL,
+		StreamSigningKey: signingKey}, st, eventsse.NewBroker())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,21 +642,20 @@ func TestACastSessionServesItsTitlesAnswers(t *testing.T) {
 	}
 }
 
-// A session's media requests go upstream with the session's upstream pass,
-// the same on each request of the session and another for another session,
-// signed to run out with the session, and with nothing of the TV's: no
-// header, no ?stream= or ?token= of its own. What comes back holds no trace
-// of the pass: the addresses of a playlist keep the rest of their query, a
-// segment's bytes come through as they are.
+// A session's media requests go upstream with an upstream pass of the
+// session's, the same on each request of the session within one window and
+// another for another session, signed to run out at the end of the next
+// window, and with nothing of the TV's: no header, no ?stream= or ?token=
+// of its own. What comes back holds no trace of the pass: the addresses of a
+// playlist keep the rest of their query, a segment's bytes come through as
+// they are.
 func TestACastSessionsStreamsCarryNoCredentialOfTheTVs(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
 	session := castOf(t, h, sender, "film")
-	var expires time.Time
-	if err := json.Unmarshal([]byte(`"`+answerOf(t, do(h, "GET", "/api/v1/cast/session", castHeader(session)))["expires_at"].(string)+`"`), &expires); err != nil {
-		t.Fatal(err)
-	}
+	now := pinCastClock(t, time.Now().Truncate(castWindow).Add(time.Minute))
+	expires := now.Truncate(castWindow).Add(2 * castWindow)
 	cw.up.take()
 
 	w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8?caps=hevc&stream=tv-own&token=tv-own", castHeader(session))
@@ -667,7 +675,7 @@ func TestACastSessionsStreamsCarryNoCredentialOfTheTVs(t *testing.T) {
 	pass := got[0].stream
 	payload, _ := base64.RawURLEncoding.DecodeString(pass[:strings.IndexByte(pass, '.')])
 	if !strings.HasPrefix(string(payload), "sender-1;cast=") || !strings.HasSuffix(string(payload), "|"+strconv.FormatInt(expires.Unix(), 10)) {
-		t.Errorf("the upstream pass's user part %q, want the sender's, its session's, running out at %d", payload, expires.Unix())
+		t.Errorf("the upstream pass's user part %q, want the sender's, its session's, running out at %d, the end of the next window", payload, expires.Unix())
 	}
 
 	for path, cleaned := range map[string]bool{

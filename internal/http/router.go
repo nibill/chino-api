@@ -130,6 +130,10 @@ func NewRouter(cfg config.Config, st *store.Store, events *eventsse.Broker) (htt
 			// it casts to: good once and for 60 seconds, traded there for
 			// a session of the person's for that title alone (cast.go).
 			r.With(title).Post("/me/items/{id}/cast-pass", postCastPass(st, kc, streamKC, signer))
+			// The phone stops casting: every cast session of the person's
+			// ends, or those of one title (?item=), and so does a pass not
+			// traded yet (cast.go).
+			r.Delete("/me/cast-sessions", deleteCastSessions(st))
 			// Which of the titles a client keeps the viewer may watch now,
 			// in one request: the phone deletes the downloads of the others
 			// (available.go).
@@ -384,7 +388,7 @@ func NewRouter(cfg config.Config, st *store.Store, events *eventsse.Broker) (htt
 			// katalog-stream (ffmpeg -c:s webvtt). Proxied here so the
 			// player can append ?stream=… and the browser's <track src>
 			// works without CORS.
-			r.With(title).Get("/items/{id}/play/subtitles/{streamIndex}.vtt", proxyEmbeddedSubtitle(streamKC))
+			r.With(title).Get("/items/{id}/play/subtitles/{streamIndex:[0-9]+}.vtt", proxyEmbeddedSubtitle(streamKC))
 			// Sidecar (pre-packaged) subtitle file. The subtitles list
 			// handler above synthesises URLs that point here; the player
 			// then mounts them as <track src>. Stream-token auth so the
