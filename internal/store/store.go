@@ -86,7 +86,8 @@ func (s *Store) GetResume(ctx context.Context, userID, itemID string) (Resume, e
 // ProgressRow is one row from the playback_progress table.
 // Finished is true when the saved position is in the title's finished end
 // (its last 5 % or 2 minutes, Finished; the length known) or the title is
-// marked watched. The handler uses this flag to decide whether to surface
+// marked watched, the mark no older than the position (ListContinueWatching).
+// The handler uses this flag to decide whether to surface
 // the row as-is (in-progress) or substitute the parent series' next episode
 // (finished episode) / drop it (finished movie).
 type ProgressRow struct {
@@ -113,10 +114,11 @@ func (s *Store) ListContinueWatching(ctx context.Context, userID string, limit i
 	//   1. The position is in the title's finished end (Finished: its
 	//      last 5 % or 2 minutes), where postProgress marks it watched too
 	//      - but for a title taken off Continue Watching (dismiss).
-	//   2. The user clicks the watched toggle (chino-web DetailPage /
-	//      EpisodesList) at an arbitrary position → a watched_history
-	//      row exists, but position may be well short of the end (e.g.
-	//      they stopped during credits).
+	//   2. The title is marked watched: by the player where its credits
+	//      begin (or at 95 %), or by the user's watched toggle (chino-web
+	//      DetailPage / EpisodesList) at an arbitrary position → a
+	//      watched_history row exists, but position may be well short of
+	//      the end (e.g. they stopped during credits).
 	// Either path must trigger the same handler-side branch (drop
 	// movies, substitute next episode for series). So we treat
 	// "in watched_history" as equivalent to "at-end" for the finished
@@ -125,7 +127,9 @@ func (s *Store) ListContinueWatching(ctx context.Context, userID string, limit i
 	// A watched mark counts only where it is no older than the position:
 	// a title watched before and started again (a position saved after
 	// the mark) is being watched again, and comes back as a half-watched
-	// card; the mark stays for the Watched pill.
+	// card; the mark stays for the Watched pill. The positions the play
+	// that marked the title saves after the mark move the mark along
+	// (markGoesOn), so a title left in its credits stays finished.
 	rows, err := s.p.Query(ctx,
 		`SELECT p.item_id, p.position_sec, p.duration_sec,
 		        (
@@ -506,12 +510,59 @@ func (s *Store) BumpFeedbackReport(ctx context.Context, fingerprint string) (int
 	return count, err
 }
 
+// The play that marked a title watched goes on saving its position: every
+// player marks a title once per play, where its credits begin (or at 95 %),
+// and saves the position after that until it closes. A position saved for a
+// title finished by its watched mark (the mark no older than the row) moves
+// the mark along to the save's time where the play has gone on: the new
+// position no lower than the row's, and the row's in the title's second half
+// (its length known). So a title left in its credits stays finished. A
+// lower position starts the title again, and the mark stays behind: the
+// title comes back to Continue Watching as one being watched again. A row
+// short of the second half does not move the mark either: a title marked
+// watched by the toggle at its first seconds, or with no row, and then
+// played from the start, is being watched again from its first save on.
+//
+// markGoesOn is that, in the statement that saves the position: before is
+// the rows as they stood (the statement's snapshot, which its own write does
+// not change), saved the rows written, with their time, $3 the new position.
+// It moves no mark of a row the write did not win. lockRows, the statement
+// before it, holds the rows, so that the snapshot is the last one written.
+const markGoesOn = `
+	before AS (
+	  SELECT item_id, position_sec, duration_sec, updated_at
+	  FROM playback_progress
+	  WHERE user_id = $1 AND item_id = ANY($2::text[])
+	),
+	moved AS (
+	  UPDATE watched_history w
+	     SET watched_at = GREATEST(w.watched_at, saved.updated_at)
+	    FROM before JOIN saved USING (item_id)
+	   WHERE w.user_id = $1 AND w.item_id = before.item_id
+	     AND w.watched_at >= before.updated_at
+	     AND $3::integer >= before.position_sec
+	     AND before.duration_sec > 0
+	     AND before.position_sec >= before.duration_sec / 2
+	)`
+
+// lockRows locks the rows of userID's itemIDs there are, for the rest of tx,
+// in the order of their ids.
+func lockRows(ctx context.Context, tx pgx.Tx, userID string, itemIDs []string) error {
+	_, err := tx.Exec(ctx,
+		`SELECT 1 FROM playback_progress
+		 WHERE user_id = $1 AND item_id = ANY($2::text[])
+		 ORDER BY item_id
+		 FOR UPDATE`, userID, itemIDs)
+	return err
+}
+
 // SaveProgress upserts the playback position for (user, item) of each of
 // itemIDs, in one statement: the episodes of one file share it, the same
 // position at the same updated_at. Idempotent — repeated calls just bump
 // the position and updated_at. `durationSec` is the player's view of the
 // whole movie length; we keep it so a future "Continue watching" UI can
-// show progress percentages without re-fetching the catalogue.
+// show progress percentages without re-fetching the catalogue. A watched
+// mark of the same play moves along with the position (markGoesOn).
 // ErrAccountDeleted once the account's deletion has begun (asAccount).
 func (s *Store) SaveProgress(ctx context.Context, userID string, itemIDs []string, positionSec, durationSec int) error {
 	itemIDs = distinct(itemIDs)
@@ -522,14 +573,21 @@ func (s *Store) SaveProgress(ctx context.Context, userID string, itemIDs []strin
 		positionSec = 0
 	}
 	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx,
-			`INSERT INTO playback_progress
-			   (user_id, item_id, position_sec, duration_sec, updated_at)
-			 SELECT $1, id, $3, $4, now() FROM unnest($2::text[]) AS t(id)
-			 ON CONFLICT (user_id, item_id) DO UPDATE
-			   SET position_sec = EXCLUDED.position_sec,
-			       duration_sec = GREATEST(EXCLUDED.duration_sec, playback_progress.duration_sec),
-			       updated_at   = now()`,
+			`WITH saved AS (
+			   INSERT INTO playback_progress AS p
+			     (user_id, item_id, position_sec, duration_sec, updated_at)
+			   SELECT $1, id, $3, $4, now() FROM unnest($2::text[]) AS t(id)
+			   ON CONFLICT (user_id, item_id) DO UPDATE
+			     SET position_sec = EXCLUDED.position_sec,
+			         duration_sec = GREATEST(EXCLUDED.duration_sec, p.duration_sec),
+			         updated_at   = now()
+			   RETURNING item_id, updated_at
+			 ),`+markGoesOn+`
+			 SELECT 1`,
 			userID, itemIDs, positionSec, durationSec)
 		return err
 	})
@@ -540,7 +598,8 @@ func (s *Store) SaveProgress(ctx context.Context, userID string, itemIDs []strin
 // now() - ago, written for each of itemIDs only where the row is older (an
 // earlier position, or none), so that a newer one another device wrote
 // meanwhile stays. The ids it was written for are returned: where the write
-// won.
+// won. A watched mark of the same play moves along, to the position's time,
+// only where the write won (markGoesOn).
 func (s *Store) SaveProgressPlayed(ctx context.Context, userID string, itemIDs []string, positionSec, durationSec int, ago time.Duration) ([]string, error) {
 	itemIDs = distinct(itemIDs)
 	if s == nil || s.p == nil || userID == "" || len(itemIDs) == 0 {
@@ -551,16 +610,22 @@ func (s *Store) SaveProgressPlayed(ctx context.Context, userID string, itemIDs [
 	}
 	var won []string
 	err := s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx,
-			`INSERT INTO playback_progress AS p
-			   (user_id, item_id, position_sec, duration_sec, updated_at)
-			 SELECT $1, id, $3, $4, now() - ($5::double precision * interval '1 millisecond') FROM unnest($2::text[]) AS t(id)
-			 ON CONFLICT (user_id, item_id) DO UPDATE
-			   SET position_sec = EXCLUDED.position_sec,
-			       duration_sec = GREATEST(EXCLUDED.duration_sec, p.duration_sec),
-			       updated_at   = EXCLUDED.updated_at
-			   WHERE p.updated_at < EXCLUDED.updated_at
-			 RETURNING item_id`,
+			`WITH saved AS (
+			   INSERT INTO playback_progress AS p
+			     (user_id, item_id, position_sec, duration_sec, updated_at)
+			   SELECT $1, id, $3, $4, now() - ($5::double precision * interval '1 millisecond') FROM unnest($2::text[]) AS t(id)
+			   ON CONFLICT (user_id, item_id) DO UPDATE
+			     SET position_sec = EXCLUDED.position_sec,
+			         duration_sec = GREATEST(EXCLUDED.duration_sec, p.duration_sec),
+			         updated_at   = EXCLUDED.updated_at
+			     WHERE p.updated_at < EXCLUDED.updated_at
+			   RETURNING item_id, updated_at
+			 ),`+markGoesOn+`
+			 SELECT item_id FROM saved`,
 			userID, itemIDs, positionSec, durationSec, max(ago, 0).Milliseconds())
 		if err != nil {
 			return err

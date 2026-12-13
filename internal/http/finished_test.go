@@ -132,3 +132,81 @@ func TestAFinishedTitleIsWatchedAndHasNoResumePoint(t *testing.T) {
 		t.Errorf("after two finished episodes: %q, want the third up next", got)
 	}
 }
+
+// A title the player marked watched where its credits begin, and left
+// there before its finished end while the play went on saving, is finished:
+// a film leaves Continue Watching, an episode gives its place to the next
+// one, and a file of two episodes to the episode after it. Started again,
+// each comes back.
+func TestATitleLeftInItsCreditsLeavesContinueWatching(t *testing.T) {
+	st := testStore(t)
+	is := newIssuer(t)
+	// Episodes of 22 min: their finished end begins at 20:00 (1200 s).
+	kat := newFileCatalog(t, map[string][]string{"show": {"S01E01", "S01E02-E03", "S01E04"}}, "film")
+	h := filesRouter(t, is, kat.URL, st)
+
+	post := func(t *testing.T, header http.Header, id string, pos, dur int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"position_sec":%d,"duration_sec":%d}`, pos, dur)
+		if w := send(h, "POST", "/api/v1/items/"+id+"/progress", header, body); w.Code != http.StatusNoContent {
+			t.Fatalf("%s's progress: %d %s", id, w.Code, w.Body)
+		}
+	}
+	mark := func(t *testing.T, header http.Header, id string) {
+		t.Helper()
+		if w := do(h, "POST", "/api/v1/me/items/"+id+"/watched", header); w.Code != http.StatusNoContent {
+			t.Fatalf("%s watched: %d %s", id, w.Code, w.Body)
+		}
+	}
+	// play is a play from start to left, marked where the credits begin.
+	play := func(t *testing.T, header http.Header, id string, credits, left, dur int) {
+		t.Helper()
+		post(t, header, id, credits-10, dur)
+		mark(t, header, id)
+		for pos := credits; pos <= left; pos += 10 {
+			post(t, header, id, pos, dur)
+		}
+	}
+	cards := func(t *testing.T, header http.Header) string {
+		t.Helper()
+		var out []string
+		for _, c := range continueCards(t, h, header) {
+			s := fmt.Sprintf("%s@%d", c.ID, c.PositionSec)
+			if c.UpNext {
+				s += " up next"
+			}
+			out = append(out, s)
+		}
+		return strings.Join(out, ", ")
+	}
+
+	// A film of 2 h, its credits at 1:51:40, left at 1:52:10, before the
+	// finished end at 1:54:00.
+	film := bearerWith(t, is, "film-viewer", nil)
+	play(t, film, "film", 6700, 6730, 7200)
+	if got := cards(t, film); got != "" {
+		t.Errorf("a film left in its credits: %q, want no card", got)
+	}
+	post(t, film, "film", 600, 7200)
+	if got := cards(t, film); got != "film@600" {
+		t.Errorf("the film started again: %q, want its card", got)
+	}
+
+	// An episode, its credits at 19:00, left at 19:40.
+	viewer := bearerWith(t, is, "episode-viewer", nil)
+	play(t, viewer, "s01e01", 1140, 1180, 1320)
+	if got := cards(t, viewer); got != "s01e02@0 up next" {
+		t.Errorf("an episode left in its credits: %q, want the next one up next", got)
+	}
+
+	// A file of two episodes, played from its second: the episode after it.
+	file := bearerWith(t, is, "file-viewer", nil)
+	play(t, file, "s01e03", 2580, 2620, 2700)
+	if got := cards(t, file); got != "s01e04@0 up next" {
+		t.Errorf("a file left in its credits: %q, want the episode after it", got)
+	}
+	post(t, file, "s01e03", 120, 2700)
+	if got := cards(t, file); got != "s01e02@120" {
+		t.Errorf("the file started again: %q, want the holder's card", got)
+	}
+}

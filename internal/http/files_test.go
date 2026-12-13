@@ -65,7 +65,8 @@ func filed(seriesID string, codes ...string) []fileEpisode {
 // as filed takes them: it answers a series' episodes, each episode and each
 // series by id, and what a cap allows (everything). plain answers as a
 // katalog-api that knows nothing of files that hold several episodes, down as
-// one that does not answer. It counts the requests for each path.
+// one that does not answer. It counts the requests for each path. films are
+// the ids of films it knows besides.
 type fileCatalog struct {
 	*httptest.Server
 	mu    sync.Mutex
@@ -74,11 +75,14 @@ type fileCatalog struct {
 	asked map[string]int
 }
 
-func newFileCatalog(t *testing.T, series map[string][]string) *fileCatalog {
+func newFileCatalog(t *testing.T, series map[string][]string, films ...string) *fileCatalog {
 	t.Helper()
 	c := &fileCatalog{asked: map[string]int{}}
 	lists := map[string][]fileEpisode{}
 	items := map[string]any{}
+	for _, id := range films {
+		items[id] = map[string]string{"id": id, "type": "movie", "title": "Film " + id}
+	}
 	for id, codes := range series {
 		lists[id] = filed(id, codes...)
 		items[id] = map[string]string{"id": id, "type": "series", "title": "Series " + id}

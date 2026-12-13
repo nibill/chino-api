@@ -14,6 +14,14 @@ import "fmt"
 // first second. A title whose length is not known is never finished by its
 // position.
 //
+// Continue Watching finishes a title by its watched mark too, where the mark
+// is no older than the saved position. The players mark a title where its
+// credits begin and go on saving after it; those saves move the mark along
+// while the play goes on (markGoesOn in store.go), so a title left in its
+// credits stays finished. A position saved lower than the one before starts
+// it again: it comes back as one being watched. The resume point (GET
+// progress) is decided by the position alone.
+//
 // finishedSQL is the same rule on a playback_progress row named p, for the
 // queries that decide it in the database.
 
