@@ -240,6 +240,12 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 			"/api/v1/cast/items/film/poster", "/api/v1/cast/play/fonts/font-film.woff2"} {
 			w := do(h, "GET", path, castHeader(session))
 			pass := passOf(t, path, origin.take())
+			// A font's route passes application/octet-stream, which
+			// ProxyStream makes of every type it does not serve, as a
+			// font's file, watched: this one holds the pass, and is 502.
+			if strings.HasPrefix(path, "/api/v1/cast/play/fonts/") && w.Code == http.StatusBadGateway && !holdsPass(w.Body.String(), pass) {
+				continue
+			}
 			if w.Code != http.StatusOK || w.Body.String() != castCleanPlaylist || holdsPass(w.Body.String(), pass) {
 				t.Errorf("%s answered as %q: %d %q, want it cleaned", path, ty, w.Code, w.Body)
 			}
@@ -275,12 +281,13 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 			t.Errorf("%s encoded %q: %d %q %q, want 502", c.path, c.enc, w.Code, w.Header().Get("Content-Encoding"), w.Body)
 		}
 	}
-	// Bytes of the media types go as they come, encoded or not.
+	// A playlist that holds the pass, under a media type on a route of
+	// bytes, goes out as bytes, watched, and is refused.
 	answer("video/mp4", "")
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/v0/seg-00001.m4s", castHeader(session)); w.Code != http.StatusOK || w.Header().Get("Content-Type") != "video/mp4" {
-		t.Errorf("a segment: %d %q", w.Code, w.Header().Get("Content-Type"))
+	if w := do(h, "GET", "/api/v1/cast/items/film/play/v0/seg-00001.m4s", castHeader(session)); w.Code != http.StatusBadGateway ||
+		holdsPass(w.Body.String(), passOf(t, "a segment", origin.take())) {
+		t.Errorf("a segment that holds the pass: %d %q, want 502", w.Code, w.Body)
 	}
-	origin.take()
 }
 
 // Wherever an answer quotes the pass, it is taken out: as stream=, bare, and

@@ -230,6 +230,9 @@ func castGrantOf(it *katalog.Item, segs []katalog.Segment, files []string, marks
 	g := store.CastGrant{ItemID: it.ID, FileIDs: files, Marks: marks}
 	for i := range subs {
 		g.SubtitleIDs = append(g.SubtitleIDs, subs[i].ID)
+		if slices.ContainsFunc(castBitmapFormats, func(f string) bool { return strings.EqualFold(f, subs[i].Format) }) {
+			g.BitmapSubtitleIDs = append(g.BitmapSubtitleIDs, subs[i].ID)
+		}
 		subs[i].URL = castPath(subs[i].URL)
 		if subs[i].Styled != nil {
 			styled := *subs[i].Styled
@@ -483,15 +486,42 @@ func castPassUntil(now, end time.Time) time.Time {
 	return exp
 }
 
-// castUpstream is the middleware of a cast session's media routes: the
-// request goes upstream with an upstream pass of the session's in its
-// ?stream= (castPassUntil), and without anything of the TV's credentials
-// (its Authorization, a ?stream= or ?token= it sent); the answer comes back
-// cleaned of the pass (castWriter). A route whose answer is text (ranged
-// false) asks upstream for all of it: the TV's Range is not passed on, as a
-// part of a text can't be cleaned of a pass it holds a part of. If-Range is
-// passed on by none.
-func castUpstream(signer *auth.Signer, ranged bool) func(http.Handler) http.Handler {
+// castKind is what a cast session's media route serves, which decides what
+// of its answer goes to the TV as it comes; never what upstream says it
+// sends.
+type castKind int
+
+const (
+	// castText is a route of text that chino-stream may copy the query
+	// into: a playlist, /info, a WebVTT, a styled original, a text
+	// subtitle. Its answer is asked for whole and always held and cleaned,
+	// whatever its type, maxHeld bytes at most.
+	castText castKind = iota
+	// castMedia is a route of media bytes: a segment, an init segment, the
+	// progressive file, a picture. Its range goes upstream; an answer of a
+	// type castPassedOn passes goes out as it comes, watched for the pass
+	// (castWriter); any other is held and cleaned as a text's.
+	castMedia
+	// castFile is a route of a file of bytes: a bitmap subtitle, a font. It
+	// is asked for whole; an answer of one of the route's own types goes out
+	// as it comes, watched for the pass, of any size; any other is held and
+	// cleaned as a text's.
+	castFile
+)
+
+// castUpstream is the middleware of a cast session's media routes, those
+// of kind (castKind): the request goes upstream with an upstream pass of
+// the session's in its ?stream= (castPassUntil), and without anything of
+// the TV's credentials (its Authorization, a ?stream= or ?token= it sent);
+// the answer comes back cleaned of the pass (castWriter). The TV's Range
+// goes upstream only on a route of castMedia: a part of a text can't be
+// cleaned of a pass it holds a part of, and a file is watched whole.
+// If-Range goes upstream on none. passes are the types an answer of a
+// castMedia or castFile route goes out as it comes with; nil for castText.
+func castUpstream(signer *auth.Signer, kind castKind, passes func(contentType string) bool) func(http.Handler) http.Handler {
+	if kind == castText {
+		passes = nil
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c := castFrom(r.Context())
@@ -508,10 +538,10 @@ func castUpstream(signer *auth.Signer, ranged bool) func(http.Handler) http.Hand
 			up.URL.RawQuery = q.Encode()
 			up.Header.Del("Authorization")
 			up.Header.Del("If-Range")
-			if !ranged {
+			if kind != castMedia {
 				up.Header.Del("Range")
 			}
-			cw := &castWriter{w: w, secret: pass}
+			cw := newCastWriter(w, pass, passes)
 			defer func() {
 				if v := recover(); v != nil {
 					if v == http.ErrAbortHandler && cw.held {
@@ -528,12 +558,13 @@ func castUpstream(signer *auth.Signer, ranged bool) func(http.Handler) http.Hand
 	}
 }
 
-// castPassedOn reports whether an answer of the type contentType goes to
-// the TV as it comes: a video's, an audio track's, a picture's or a font's
-// bytes, which quote no request. Every other type is held and cleaned
-// (castWriter), a playlist under any name (audio/mpegurl too), an SVG and
-// an XML or JSON of any family among them, and so is an answer of no type or
-// one that does not parse.
+// castPassedOn reports whether an answer of the type contentType, on a
+// route of media bytes (castMedia), goes to the TV as it comes: a video's,
+// an audio track's or a picture's bytes, which quote no request. Every
+// other type is held and cleaned (castWriter), a playlist under any name
+// (audio/mpegurl too), an SVG and an XML or JSON of any family among them,
+// and so is an answer of no type or one that does not parse. It holds by
+// itself, whatever ProxyStream's servedType did with the type before.
 func castPassedOn(contentType string) bool {
 	mt, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
@@ -551,25 +582,78 @@ func castPassedOn(contentType string) bool {
 	return false
 }
 
+// castBitmapSubtitleTypes are the types chino-stream serves a bitmap
+// subtitle's file with, by the format the catalog recorded for it.
+var castBitmapSubtitleTypes = []string{"application/pgs", "application/x-vobsub", "application/dvb-subtitles"}
+
+// castBitmapSubtitle reports whether contentType is a bitmap subtitle's,
+// which a bitmap subtitle's route (castFile) passes as it comes.
+func castBitmapSubtitle(contentType string) bool {
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && slices.Contains(castBitmapSubtitleTypes, mt)
+}
+
+// castFontType reports whether contentType is a font's, which a font's
+// route (castFile) passes as it comes: a font type, or
+// application/octet-stream, a font of no format chino-stream knows (.bin).
+func castFontType(contentType string) bool {
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	family, sub, _ := strings.Cut(mt, "/")
+	return family == "font" && !strings.HasSuffix(sub, "+xml") && !strings.Contains(sub, "svg") ||
+		mt == "application/octet-stream"
+}
+
+// castBitmapFormats are the formats of a subtitle the catalog records for a
+// bitmap's (PGS, VobSub, DVB): its file is bytes, which a cast session
+// passes through (castFile).
+var castBitmapFormats = []string{"pgs", "vobsub", "dvb"}
+
 // castWriter is the answer to a cast session's media request on its way to
-// the TV, Cache-Control private whatever upstream said: an answer that is
-// not of a type passed on (castPassedOn) is held, maxHeld bytes at most, and
-// goes out with every trace of secret (the upstream pass) taken out of it
-// (castClean); any other goes out as it comes. A held answer that is a part
-// (206, a Content-Range, multipart/byteranges) or encoded (a
-// Content-Encoding but identity) can't be cleaned, and is answered 502.
+// the TV, Cache-Control private whatever upstream said, and without a
+// header that holds anything of secret (the upstream pass). An answer of a
+// type passes takes is passed through as it comes, watched for the pass: its
+// header and its bytes go out once they are known to hold none of it, the
+// last few held back until the next are seen, and an answer found to hold
+// it is 502, or cut off where bytes of it went out. Any other answer is
+// held, maxHeld bytes at most, and goes out with every trace of the pass
+// taken out of it (castClean); one that is a part (206, a Content-Range,
+// multipart/byteranges), encoded (a Content-Encoding but identity), longer
+// than maxHeld or holding the pass in a form castClean can't take out
+// (castHolds) is 502.
 type castWriter struct {
 	w       http.ResponseWriter
 	secret  string
+	pieces  [][]byte // the pass's user part and its signature
+	keep    int      // how many bytes a passed answer holds back
+	passes  func(string) bool
 	code    int
 	held    bool
 	body    bytes.Buffer
 	over    bool
 	refused string
+	through bool   // passed through, watched
+	out     bool   // the header went out
+	tail    []byte // the last bytes held back of a passed answer
+	leaked  bool   // a passed answer held the pass
 }
 
-// errCastUnclean is a held answer that can't be cleaned, which castWriter
-// takes nothing more of.
+func newCastWriter(w http.ResponseWriter, secret string, passes func(string) bool) *castWriter {
+	c := &castWriter{w: w, secret: secret, passes: passes}
+	user, sig, _ := strings.Cut(secret, ".")
+	for _, p := range []string{user, sig} {
+		if p != "" {
+			c.pieces = append(c.pieces, []byte(p))
+			c.keep = max(c.keep, len(p)-1)
+		}
+	}
+	return c
+}
+
+// errCastUnclean is an answer that can't be cleaned, or holds the pass,
+// which castWriter takes nothing more of.
 var errCastUnclean = errors.New("chino-api: a cast session's answer that can't be cleaned")
 
 func (c *castWriter) Header() http.Header { return c.w.Header() }
@@ -581,8 +665,18 @@ func (c *castWriter) WriteHeader(code int) {
 	c.code = code
 	h := c.w.Header()
 	h.Set("Cache-Control", "private")
-	if !bodiedStatus(code) || castPassedOn(h.Get("Content-Type")) {
+	for name, vs := range h {
+		if slices.ContainsFunc(vs, func(v string) bool { return c.holds([]byte(v)) }) {
+			h.Del(name)
+		}
+	}
+	if !bodiedStatus(code) {
+		c.out = true
 		c.w.WriteHeader(code)
+		return
+	}
+	if c.passes != nil && c.passes(h.Get("Content-Type")) {
+		c.through = true
 		return
 	}
 	c.held = true
@@ -601,48 +695,160 @@ func (c *castWriter) Write(b []byte) (int, error) {
 	if c.code == 0 {
 		c.WriteHeader(http.StatusOK)
 	}
-	if !c.held {
+	switch {
+	case c.through:
+		return c.pass(b)
+	case !c.held:
 		return c.w.Write(b)
-	}
-	if c.refused != "" {
+	case c.refused != "":
 		return 0, errCastUnclean
-	}
-	if c.over || c.body.Len()+len(b) > maxHeld {
+	case c.over || c.body.Len()+len(b) > maxHeld:
 		c.over = true
 		return 0, errOverHeld
 	}
 	return c.body.Write(b)
 }
 
-// Flush flushes an answer that is not held.
+// pass sends b of a passed answer, watched: the bytes before the last keep
+// of what came so far go out once neither b nor where it joins what came
+// before holds a piece of the pass.
+func (c *castWriter) pass(b []byte) (int, error) {
+	if c.leaked {
+		return 0, errCastUnclean
+	}
+	joint := append(slices.Clip(c.tail), b[:min(len(b), c.keep)]...)
+	if c.holdsPiece(joint) || c.holdsPiece(b) {
+		c.leaked = true
+		return 0, errCastUnclean
+	}
+	all := append(slices.Clip(c.tail), b...)
+	if len(all) <= c.keep {
+		c.tail = all
+		return len(b), nil
+	}
+	c.header()
+	cut := len(all) - c.keep
+	if _, err := c.w.Write(all[:cut]); err != nil {
+		return 0, err
+	}
+	c.tail = append([]byte(nil), all[cut:]...)
+	return len(b), nil
+}
+
+// header sends the header of a passed answer, once.
+func (c *castWriter) header() {
+	if !c.out {
+		c.out = true
+		c.w.WriteHeader(c.code)
+	}
+}
+
+// holdsPiece reports whether b holds a piece of the pass as it is.
+func (c *castWriter) holdsPiece(b []byte) bool {
+	return slices.ContainsFunc(c.pieces, func(p []byte) bool { return bytes.Contains(b, p) })
+}
+
+// holds reports whether b holds a piece of the pass as it is or
+// percent-encoded, once or more, wholly or in part (castHolds).
+func (c *castWriter) holds(b []byte) bool {
+	for range 4 {
+		if c.holdsPiece(b) {
+			return true
+		}
+		d, ok := percentDecoded(b)
+		if !ok {
+			return false
+		}
+		b = d
+	}
+	return c.holdsPiece(b)
+}
+
+// percentDecoded is b with each %XX it holds decoded, and whether it held
+// one; a % of no two hex digits stays as it is.
+func percentDecoded(b []byte) ([]byte, bool) {
+	if bytes.IndexByte(b, '%') < 0 {
+		return b, false
+	}
+	out := make([]byte, 0, len(b))
+	decoded := false
+	for i := 0; i < len(b); i++ {
+		if b[i] == '%' && i+2 < len(b) && isHex(b[i+1]) && isHex(b[i+2]) {
+			out = append(out, unHex(b[i+1])<<4|unHex(b[i+2]))
+			i += 2
+			decoded = true
+			continue
+		}
+		out = append(out, b[i])
+	}
+	return out, decoded
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unHex(c byte) byte {
+	switch {
+	case c <= '9':
+		return c - '0'
+	case c <= 'F':
+		return c - 'A' + 10
+	}
+	return c - 'a' + 10
+}
+
+// Flush flushes what went out of an answer that is not held.
 func (c *castWriter) Flush() {
-	if f, ok := c.w.(http.Flusher); ok && !c.held && c.code != 0 {
+	if f, ok := c.w.(http.Flusher); ok && !c.held && c.out {
 		f.Flush()
 	}
 }
 
-// finish sends a held answer, cleaned; one longer than maxHeld, or one that
-// can't be cleaned, is 502 errPlayback, and logged.
+// finish sends what is left of the answer: a passed answer's last bytes, a
+// held one cleaned. One that can't be cleaned, or holds the pass, is 502
+// errPlayback, and logged; a passed one found to hold the pass after bytes
+// of it went out is cut off (http.ErrAbortHandler).
 func (c *castWriter) finish() {
-	if !c.held {
-		return
-	}
-	if c.over || c.refused != "" {
+	switch {
+	case c.through && c.leaked:
+		slog.Warn("chino-api: a cast session's answer from upstream holds the upstream pass; not passed on")
+		if c.out {
+			panic(http.ErrAbortHandler)
+		}
+		c.refuse()
+	case c.through:
+		c.header()
+		if len(c.tail) > 0 {
+			_, _ = c.w.Write(c.tail)
+		}
+	case !c.held:
+	case c.over || c.refused != "":
 		why := "longer than what is held of it"
 		if c.refused != "" {
 			why = c.refused + ", which can't be cleaned"
 		}
 		slog.Warn("chino-api: a cast session's answer from upstream is " + why + "; answered 502")
-		for _, k := range []string{"Content-Length", "Content-Range", "Content-Encoding", "Accept-Ranges", "ETag", "Last-Modified", "Expires", "Vary"} {
-			c.w.Header().Del(k)
+		c.refuse()
+	default:
+		body := castClean(c.body.Bytes(), c.secret)
+		if c.holds(body) {
+			slog.Warn("chino-api: a cast session's answer from upstream holds the upstream pass in a form that can't be taken out; answered 502")
+			c.refuse()
+			return
 		}
-		http.Error(c.w, errPlayback, http.StatusBadGateway)
-		return
+		c.w.Header().Del("Content-Length")
+		c.w.WriteHeader(c.code)
+		_, _ = c.w.Write(body)
 	}
-	body := castClean(c.body.Bytes(), c.secret)
-	c.w.Header().Del("Content-Length")
-	c.w.WriteHeader(c.code)
-	_, _ = c.w.Write(body)
+}
+
+// refuse answers 502 errPlayback, without the headers of upstream's answer.
+func (c *castWriter) refuse() {
+	for _, k := range []string{"Content-Length", "Content-Range", "Content-Encoding", "Accept-Ranges", "ETag", "Last-Modified", "Expires", "Vary"} {
+		c.w.Header().Del(k)
+	}
+	http.Error(c.w, errPlayback, http.StatusBadGateway)
 }
 
 // bodiedStatus reports whether an answer of code has a body.
@@ -662,6 +868,19 @@ func castClean(body []byte, secret string) []byte {
 	body = bytes.ReplaceAll(body, append([]byte("?"), p...), nil)
 	body = bytes.ReplaceAll(body, p, nil)
 	return bytes.ReplaceAll(body, []byte(secret), nil)
+}
+
+// castSidecar serves a session's request of a sidecar subtitle (its URL
+// parameter id) with bitmap where the session recorded it as a bitmap's
+// (store.CastGrant.BitmapSubtitleIDs), with text otherwise.
+func castSidecar(text, bitmap http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c := castFrom(r.Context()); c != nil && slices.Contains(c.BitmapSubtitleIDs, chi.URLParam(r, "id")) {
+			bitmap.ServeHTTP(w, r)
+			return
+		}
+		text.ServeHTTP(w, r)
+	})
 }
 
 // castQuality are the shapes of a rung chino-stream serves under
@@ -692,11 +911,14 @@ func castRoutes(r chi.Router, st *store.Store, kc, streamKC *katalog.Client, sig
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(castAuth(st))
-		// textUp: a playlist, /info, a WebVTT, a styled original, which
-		// chino-stream may copy the query into, asked for whole; bytesUp: a
-		// segment, an init segment, the progressive file, a picture, a font,
-		// a range of which goes upstream.
-		textUp, bytesUp := castUpstream(signer, false), castUpstream(signer, true)
+		// What of an answer goes to the TV as it comes is the route's to
+		// say (castKind), not upstream's: textUp, always cleaned; bytesUp,
+		// media bytes by castPassedOn; bitmapUp and fontUp, files of their
+		// own types.
+		textUp := castUpstream(signer, castText, nil)
+		bytesUp := castUpstream(signer, castMedia, castPassedOn)
+		bitmapUp := castUpstream(signer, castFile, castBitmapSubtitle)
+		fontUp := castUpstream(signer, castFile, castFontType)
 		item := func(h http.HandlerFunc) http.Handler { return chi.Chain(castTitle, title, textUp).Handler(h) }
 		itemBytes := func(h http.HandlerFunc) http.Handler { return chi.Chain(castTitle, title, bytesUp).Handler(h) }
 		// The path parameters that go upstream take only the shapes
@@ -723,10 +945,15 @@ func castRoutes(r chi.Router, st *store.Store, kc, streamKC *katalog.Client, sig
 		r.Method(http.MethodGet, "/cast/items/{id}/play/trickplay/thumbnails.vtt", item(proxyTrickplayVTT(streamKC)))
 		r.Method(http.MethodGet, "/cast/items/{id}/play/trickplay/sprite-{n:[0-9]+}.jpg", itemBytes(proxyTrickplaySprite(streamKC)))
 		r.Method(http.MethodGet, "/cast/items/{id}/play/subtitles/{streamIndex:[0-9]+}.vtt", item(proxyEmbeddedSubtitle(streamKC)))
-		subtitle := chi.Chain(castOwned(func(c *store.CastSession) []string { return c.SubtitleIDs }), g.subtitle, textUp)
-		r.Method(http.MethodGet, "/cast/play/subs/{id}.vtt", subtitle.Handler(proxySidecarSubtitle(streamKC)))
-		r.Method(http.MethodGet, "/cast/play/subs/{id}.ass", subtitle.Handler(proxyStyledSubtitle(streamKC)))
-		font := chi.Chain(castOwned(func(c *store.CastSession) []string { return c.FontIDs }), g.font, bytesUp)
+		// A subtitle's .vtt route serves a bitmap's file where the catalog
+		// recorded a bitmap format for it when the pass was made
+		// (BitmapSubtitleIDs), and text otherwise; its styled original is
+		// text.
+		subtitle := chi.Chain(castOwned(func(c *store.CastSession) []string { return c.SubtitleIDs }), g.subtitle)
+		sidecar := proxySidecarSubtitle(streamKC)
+		r.Method(http.MethodGet, "/cast/play/subs/{id}.vtt", subtitle.Handler(castSidecar(textUp(sidecar), bitmapUp(sidecar))))
+		r.Method(http.MethodGet, "/cast/play/subs/{id}.ass", subtitle.Handler(textUp(proxyStyledSubtitle(streamKC))))
+		font := chi.Chain(castOwned(func(c *store.CastSession) []string { return c.FontIDs }), g.font, fontUp)
 		for _, ext := range fontExtensions {
 			r.Method(http.MethodGet, "/cast/play/fonts/{id}."+ext, font.Handler(proxyFont(streamKC, ext)))
 		}

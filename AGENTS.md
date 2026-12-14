@@ -40,7 +40,7 @@ of what chino-api keeps (progress, watched, finished titles, Continue
 Watching, account deletion and the writes refused after it, a capped viewer's
 lists, the account's settings, a database error's answer, lists by kind, a
 report joining its GitLab issue, a report's tracker, the account lock, cast
-passes and sessions: 104 of the 301) need a
+passes and sessions: 108 of the 306) need a
 PostgreSQL in which they may create and drop schemas, named by
 `CHINO_API_TEST_DATABASE_URL`; each works in a schema of its own and drops it.
 Without it they are skipped, and where `CI` is set (GitHub's runners set it)
@@ -118,8 +118,11 @@ inside its cluster ([how it is deployed](https://github.com/zaentrum/zaentrum/bl
   into its playlists as chino-stream does; that a real chino-stream's every
   answer is cleaned of the upstream pass, and that the Android TV app's
   player sends the `Cast` header on its segment requests, are unchecked. The
-  cleaning takes out the pass as it is; a copy of it encoded otherwise (each
-  character percent-encoded, base64) would not be found, and no test has one.
+  cleaning takes out the pass as it is, and refuses an answer that holds it
+  percent-encoded; a copy of it encoded otherwise (base64, or in the bytes of
+  a file that goes as it comes, percent-encoded) would not be found. A part
+  of a segment (a range) is watched only for what of the pass it holds
+  whole.
 - The process's start (`cmd/server`) has no test, the hourly sweep of the
   cast passes and sessions it starts among it (`store.SweepCast` itself has
   one).

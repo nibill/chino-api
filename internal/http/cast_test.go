@@ -29,7 +29,7 @@ import (
 // castCatalog is a katalog-api for the cast tests: the films film (rated
 // 12), other (6) and adult (16), and the episodes e1 and e2 of one file (e1
 // holds it, 12), each with a subtitle sub-<id> that has a styled original, a
-// font font-<id> and an extra; it holds a capped viewer to the cap chino-api
+// bitmap subtitle pgs-<id>, a font font-<id> and an extra; it holds a capped viewer to the cap chino-api
 // passes and answers a title's routes only with a bearer, as katalog-api
 // does, and counts what it is asked.
 type castCatalog struct {
@@ -76,7 +76,7 @@ func newCastCatalog(t *testing.T) *castCatalog {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ids": out})
 		case len(parts) == 3 && (parts[0] == "subtitles" || parts[0] == "fonts") && parts[2] == "asset":
-			item := strings.TrimPrefix(strings.TrimPrefix(parts[1], "sub-"), "font-")
+			item := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(parts[1], "sub-"), "pgs-"), "font-")
 			if _, ok := ages[item]; !ok {
 				http.NotFound(w, r)
 				return
@@ -90,9 +90,10 @@ func newCastCatalog(t *testing.T) *castCatalog {
 		case len(parts) == 2 && parts[0] == "items":
 			id := parts[1]
 			item := map[string]any{"id": id, "type": "movie", "title": "Title " + id,
-				"subtitles": []any{map[string]any{"id": "sub-" + id, "lang": "en", "format": "srt", "styled_format": "ass"}},
-				"fonts":     []any{map[string]any{"id": "font-" + id, "format": "ttf", "names": []string{"Sans"}}},
-				"extras":    []any{map[string]any{"id": castExtra, "kind": "trailer", "title": "Trailer"}},
+				"subtitles": []any{map[string]any{"id": "sub-" + id, "lang": "en", "format": "srt", "styled_format": "ass"},
+					map[string]any{"id": "pgs-" + id, "lang": "de", "format": "pgs"}},
+				"fonts":  []any{map[string]any{"id": "font-" + id, "format": "ttf", "names": []string{"Sans"}}},
+				"extras": []any{map[string]any{"id": castExtra, "kind": "trailer", "title": "Trailer"}},
 			}
 			switch id {
 			case "e1":

@@ -913,21 +913,41 @@ its `?stream=`, signed with `STREAM_SIGNING_KEY` like a stream token:
 - chino-stream copies it into the addresses of every playlist it serves, and
   chino-api takes it out of each answer before the answer goes to the TV.
 
-The cleaning fails closed:
+The cleaning fails closed. What of an answer goes to the TV as it comes is
+decided by its route, never by the type upstream gives it:
 
-- only a video's, an audio track's (not a playlist's), a picture's or a
-  font's bytes go to the TV as they come; every other answer is held (8 MiB
-  at most) and cleaned, whatever its type, and one of no type too;
-- the TV's `Range` goes upstream only on the routes of bytes (the segments,
-  the init segments, the progressive `play`, the pictures, the fonts), never
-  on a playlist, `info` or a subtitle; `If-Range` goes upstream on none;
-- an answer that would have to be cleaned and is a part (`206`, a
-  `Content-Range`, `multipart/byteranges`), compressed or longer than what is
-  held is answered `502`, and nothing of it goes to the TV;
-- the path parameters that go upstream take only the shapes chino-stream
+| Routes under `/api/v1/cast/items/{id}/play/` and `/api/v1/cast/play/` | Kind | What reaches the TV |
+|---|---|---|
+| `info`, `master.m3u8`, every `index.m3u8`, `playlist.m3u8` and `iframes.m3u8`, `sN/seg-N.vtt`, `trickplay/thumbnails.vtt`, `subtitles/{n}.vtt`, `subs/{id}.ass`, and `subs/{id}.vtt` of a text subtitle | text | always held (8 MiB at most) and cleaned, whatever its type; asked for whole |
+| the segments (`….m4s`), the init segments (`init.mp4`), the progressive `play`, `trickplay/sprite-N.jpg`, `poster`, `backdrop` | media bytes | a video's, an audio track's (not a playlist's) or a picture's bytes as they come, of any size, the TV's `Range` passed on; any other type held and cleaned as text |
+| `subs/{id}.vtt` of a bitmap subtitle (PGS, VobSub, DVB), `fonts/{id}.{ext}` | file bytes | the file as it comes, of any size, when it is of its own types (`application/pgs`, `application/x-vobsub`, `application/dvb-subtitles`; a font type or `application/octet-stream`); any other type held and cleaned as text; asked for whole |
+
+- Which of a title's subtitles is a bitmap's is what the catalog recorded
+  for its format (`pgs`, `vobsub`, `dvb`) when the pass was made, and the
+  session keeps it; what upstream says of an answer does not change it.
+- Bytes that go as they come are watched for the upstream pass: the last
+  few are held back until the next are seen, and an answer found to hold any
+  piece of the pass is `502`, or cut off where bytes of it went out, before
+  that piece.
+- A held answer that is a part (`206`, a `Content-Range`,
+  `multipart/byteranges`), compressed, longer than 8 MiB, or holding the pass
+  in a form the cleaning can't take out (percent-encoded, character by
+  character among them) is answered `502`, and nothing of it goes to the TV.
+- No response header holds the upstream pass: a header that holds a piece
+  of it, as it is or percent-encoded, is dropped (an `ETag` made of the
+  address, for one).
+- The TV's `Range` goes upstream only on the routes of media bytes;
+  `If-Range` goes upstream on none.
+- The path parameters that go upstream take only the shapes chino-stream
   serves: a rung is `high`, `medium`, `low`, `copy`, `video`, `audiocopyN` or
   `surroundN`, a stream index digits; anything else is `404`, and nothing
   goes upstream.
+- The session is checked once a request: the progressive `play` the TV
+  started before casting stopped plays on to its end.
+- The upstream pass's 5 to 10 minutes are counted by chino-api's clock and
+  checked by chino-stream's: a clock of chino-stream's ahead by more than a
+  few minutes makes its requests fail late in each window, as `401`s
+  upstream.
 
 Every answer under `/api/v1/cast/` is `Cache-Control: private` (`no-store`
 where it carries a credential), upstream's `public` replaced, and

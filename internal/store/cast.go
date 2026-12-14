@@ -64,7 +64,8 @@ var (
 
 // CastGrant is what a cast pass, and the session made of it, opens: the
 // title, the episodes of its file (which a position of it is written for),
-// its subtitles and fonts by id, the sender's rights as a stream pass's
+// its subtitles and fonts by id, those of its subtitles that are bitmaps
+// (BitmapSubtitleIDs, of SubtitleIDs), the sender's rights as a stream pass's
 // marks (auth.PassMarks), and the answers the session is served of the
 // title, as JSON (Answers, read with CastAnswers).
 type CastGrant struct {
@@ -72,8 +73,11 @@ type CastGrant struct {
 	FileIDs     []string
 	SubtitleIDs []string
 	FontIDs     []string
-	Marks       string
-	Answers     []byte
+	// BitmapSubtitleIDs are the subtitles of SubtitleIDs whose format the
+	// catalog recorded as a bitmap's when the pass was made.
+	BitmapSubtitleIDs []string
+	Marks             string
+	Answers           []byte
 }
 
 // CastPass is a pass as CastPassOf finds it: whose it is and what it
@@ -160,11 +164,11 @@ func (s *Store) MintCastPass(ctx context.Context, userID string, g CastGrant) (s
 			return err
 		}
 		return tx.QueryRow(ctx,
-			`INSERT INTO cast_passes (pass_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, answers)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			`INSERT INTO cast_passes (pass_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, answers, bitmap_subtitle_ids)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $10)
 			 RETURNING now() + $9 * interval '1 second'`,
 			hash, userID, g.ItemID, nonNil(g.FileIDs), nonNil(g.SubtitleIDs), nonNil(g.FontIDs), g.Marks, g.Answers,
-			CastPassTTL.Seconds()).Scan(&expires)
+			CastPassTTL.Seconds(), nonNil(g.BitmapSubtitleIDs)).Scan(&expires)
 	})
 	if err != nil {
 		return "", time.Time{}, err
@@ -186,9 +190,9 @@ func (s *Store) CastPassOf(ctx context.Context, pass string) (*CastPass, error) 
 		p    CastPass
 	)
 	err := s.p.QueryRow(ctx,
-		`SELECT pass_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks
+		`SELECT pass_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, bitmap_subtitle_ids, marks
 		 FROM cast_passes WHERE pass_hash = $1`, hash).
-		Scan(&kept, &p.UserID, &p.ItemID, &p.FileIDs, &p.SubtitleIDs, &p.FontIDs, &p.Marks)
+		Scan(&kept, &p.UserID, &p.ItemID, &p.FileIDs, &p.SubtitleIDs, &p.FontIDs, &p.BitmapSubtitleIDs, &p.Marks)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && subtle.ConstantTimeCompare(kept, hash) != 1 {
 		return nil, ErrCastPassUnknown
 	}
@@ -225,9 +229,9 @@ func (s *Store) TradeCastPass(ctx context.Context, userID, pass string) (string,
 			`UPDATE cast_passes SET used_at = now()
 			 WHERE pass_hash = $1 AND user_id = $2 AND used_at IS NULL
 			   AND created_at >= now() - $3 * interval '1 second'
-			 RETURNING item_id, file_ids, subtitle_ids, font_ids, marks, answers`,
+			 RETURNING item_id, file_ids, subtitle_ids, font_ids, bitmap_subtitle_ids, marks, answers`,
 			hash, userID, CastPassTTL.Seconds()).
-			Scan(&sess.ItemID, &sess.FileIDs, &sess.SubtitleIDs, &sess.FontIDs, &sess.Marks, &sess.Answers)
+			Scan(&sess.ItemID, &sess.FileIDs, &sess.SubtitleIDs, &sess.FontIDs, &sess.BitmapSubtitleIDs, &sess.Marks, &sess.Answers)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Used meanwhile, late meanwhile, or none of userID's.
 			var used bool
@@ -247,11 +251,11 @@ func (s *Store) TradeCastPass(ctx context.Context, userID, pass string) (string,
 			return err
 		}
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO cast_sessions (session_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, answers, expires_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + $9 * interval '1 second')
+			`INSERT INTO cast_sessions (session_hash, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, answers, expires_at, bitmap_subtitle_ids)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + $9 * interval '1 second', $10)
 			 RETURNING id, expires_at::timestamptz`,
 			sessionHash, userID, sess.ItemID, sess.FileIDs, sess.SubtitleIDs, sess.FontIDs, sess.Marks, sess.Answers,
-			CastSessionTTL.Seconds()).Scan(&sess.ID, &sess.ExpiresAt); err != nil {
+			CastSessionTTL.Seconds(), sess.BitmapSubtitleIDs).Scan(&sess.ID, &sess.ExpiresAt); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE cast_passes SET answers = NULL WHERE pass_hash = $1`, hash); err != nil {
@@ -284,10 +288,10 @@ func (s *Store) CastSessionOf(ctx context.Context, session string) (*CastSession
 		c    CastSession
 	)
 	err := s.p.QueryRow(ctx,
-		`SELECT session_hash, id, user_id, item_id, file_ids, subtitle_ids, font_ids, marks, expires_at::timestamptz
+		`SELECT session_hash, id, user_id, item_id, file_ids, subtitle_ids, font_ids, bitmap_subtitle_ids, marks, expires_at::timestamptz
 		 FROM cast_sessions
 		 WHERE session_hash = $1 AND ended_at IS NULL AND expires_at > now()`, hash).
-		Scan(&kept, &c.ID, &c.UserID, &c.ItemID, &c.FileIDs, &c.SubtitleIDs, &c.FontIDs, &c.Marks, &c.ExpiresAt)
+		Scan(&kept, &c.ID, &c.UserID, &c.ItemID, &c.FileIDs, &c.SubtitleIDs, &c.FontIDs, &c.BitmapSubtitleIDs, &c.Marks, &c.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
