@@ -353,3 +353,48 @@ func TestACastAnswerHoldingThePassEncodedIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// castWriter's watch of what it passes, by itself: a file written in small
+// pieces goes out whole and in order, the last bytes held back until the
+// end; a pass written across two writes is caught at the second, and no
+// byte of it is out by then.
+func TestACastWriterHoldsBackWhatCouldBeAPieceOfThePass(t *testing.T) {
+	pass := "c2VuZGVyLTE7Y2FzdD0xfDE3OTcyMDMwMzI.ILEpxumM_DeOCMwm4cWMjkXutK_jcn6lTyHHuIiGU8A"
+	file := bitmapBytes(10_000)
+	rec := httptest.NewRecorder()
+	c := newCastWriter(rec, pass, castBitmapSubtitle)
+	c.Header().Set("Content-Type", "application/pgs")
+	c.WriteHeader(http.StatusOK)
+	for i := 0; i < len(file); i += 7 {
+		if _, err := c.Write(file[i:min(i+7, len(file))]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.finish()
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), file) {
+		t.Fatalf("a file in pieces of 7: %d, %d bytes, want it whole", rec.Code, rec.Body.Len())
+	}
+
+	user, sig, _ := strings.Cut(pass, ".")
+	for _, piece := range []string{user, sig} {
+		for _, cut := range []int{1, len(piece) / 2, len(piece) - 1} {
+			rec := httptest.NewRecorder()
+			c := newCastWriter(rec, pass, castBitmapSubtitle)
+			c.Header().Set("Content-Type", "application/pgs")
+			c.WriteHeader(http.StatusOK)
+			if _, err := c.Write(append(bitmapBytes(500), piece[:cut]...)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Write(append([]byte(piece[cut:]), bitmapBytes(500)...)); err == nil {
+				t.Errorf("%.6s… cut at %d: the write that completes it was taken", piece, cut)
+			}
+			func() {
+				defer func() { _ = recover() }()
+				c.finish()
+			}()
+			if bytes.Contains(rec.Body.Bytes(), []byte(piece[:cut])) {
+				t.Errorf("%.6s… cut at %d: its first %d bytes went out", piece, cut, cut)
+			}
+		}
+	}
+}
