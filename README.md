@@ -547,7 +547,10 @@ are judged against:
   `chino_player_progress_saves_total`, and `chino_api_http_requests_total` and
   `chino_api_http_request_duration_seconds` by route and status: an answer
   cut off with the status it went out with, a handler's panic before any
-  as `500`.
+  as `500`; and `chino_api_cast_answers_refused_total{route,reason}` and
+  `chino_api_cast_pass_cleaned_total{route,where}`, a cast session's
+  answers from upstream not passed on as they came
+  ([below](#casting-to-the-tv-app)).
 
 What chino-web sends, and how often, is in its README.
 
@@ -808,13 +811,19 @@ Content-Type: application/json
 {"cast_pass":"cpass_q3V…","item_id":"2b0c…","expires_at":"2026-12-13T20:01:00Z"}
 ```
 
-The title is checked as on every route of one title: `404` (plain text "not
-found") for a title there is not and for one above the sender's cap, one
-answer for both. The other answers:
+The title is asked for by the catalog's id, a lower-case UUID, spelt as
+chino-stream compares it with its paths: any other id (upper case,
+percent-encoded, with a `;` or a `|`, too long or too short) is `400
+cast_item_invalid`, before the catalog is asked anything and before anything
+is signed. The title is then checked as on every route of one title: `404`
+(plain text "not found") for a title there is not and for one above the
+sender's cap, one answer for both. The other answers:
 
 - `429 cast_pass_limit` with `Retry-After: 60` past 10 passes a minute;
 - `403 cast_pass_account` for an account whose rights a pass can't carry;
 - `401 account_deleted`;
+- `502 catalog_unavailable` where the catalog answers for an id spelt
+  otherwise;
 - `503 cast_unavailable` on a server without a database.
 
 **Example: the TV brings the pass**, with no sign-in:
@@ -899,43 +908,65 @@ is used up: the TV's next request is `401 cast_session_invalid`. Another
 account's sessions go on.
 
 **Upstream.** chino-stream and katalog-manager know no cast session. A
-session's media request goes to them with an upstream pass of chino-api's in
-its `?stream=`, signed with `STREAM_SIGNING_KEY` like a stream token:
+session's media request goes to them with an upstream pass of chino-api's,
+signed with `STREAM_SIGNING_KEY` like a stream token:
 
-- it is the sender's, with `;cast=<session number>` after the account's id
-  and the sender's rights after that;
+- its user part is `<sender>;cast=<session number>;item=<title id><the
+  sender's marks>`: the item mark right after the session, the sender's
+  rights after it, the cap last, as chino-stream's README spells it under
+  "Stream passes". chino-stream answers the pass for that title alone, its
+  subtitles and fonts among it, and `403` for any other;
+- it goes to chino-stream in the header `Authorization: Stream <pass>`, and
+  nothing in `?stream=`; to katalog-manager, for the title's `poster` and
+  `backdrop`, in `?stream=`, the one place it takes a pass;
+- nothing of the TV's own goes with it: not its `Authorization`, not a
+  `stream` or `token` in its query (by their names as the query decodes
+  them, `%73tream` among them); the rest of the query goes on as it is;
 - it is minted for a window of 5 minutes and runs out at the end of the
   window after it (5 to 10 minutes), or with the session where that is
   sooner: every request of a session within one window has the same pass,
   and a session that ended gets none, so the last one runs out within 10
   minutes;
-- chino-api takes no such pass on its own routes;
-- chino-stream copies it into the addresses of every playlist it serves, and
-  chino-api takes it out of each answer before the answer goes to the TV.
+- chino-api takes no such pass on its own routes.
 
-The cleaning fails closed. What of an answer goes to the TV as it comes is
-decided by its route, never by the type upstream gives it:
+With the pass in the header, chino-stream writes it into no answer: not the
+addresses of a playlist, not `/info`, not a header. What chino-api still does
+to an answer is decided by its route, never by the type upstream gives it:
 
-| Routes under `/api/v1/cast/items/{id}/play/` and `/api/v1/cast/play/` | Kind | What reaches the TV |
+| Routes under `/api/v1/cast/items/{id}/` and `/api/v1/cast/play/` | Kind | What reaches the TV |
 |---|---|---|
-| `info`, `master.m3u8`, every `index.m3u8`, `playlist.m3u8` and `iframes.m3u8`, `sN/seg-N.vtt`, `trickplay/thumbnails.vtt`, `subtitles/{n}.vtt`, `subs/{id}.ass`, and `subs/{id}.vtt` of a text subtitle | text | always held (8 MiB at most) and cleaned, whatever its type; asked for whole |
-| the segments (`….m4s`), the init segments (`init.mp4`), the progressive `play`, `trickplay/sprite-N.jpg`, `poster`, `backdrop` | media bytes | a video's, an audio track's (not a playlist's) or a picture's bytes as they come, of any size, the TV's `Range` passed on; any other type held and cleaned as text |
-| `subs/{id}.vtt` of a bitmap subtitle (PGS, VobSub, DVB), `fonts/{id}.{ext}` | file bytes | the file as it comes, of any size, when it is of its own types (`application/pgs`, `application/x-vobsub`, `application/dvb-subtitles`; a font type or `application/octet-stream`); any other type held and cleaned as text; asked for whole |
+| `play/info`, `play/master.m3u8`, every `index.m3u8`, `playlist.m3u8` and `iframes.m3u8`, `sN/seg-N.vtt`, `trickplay/thumbnails.vtt`, `subtitles/{n}.vtt`, `subs/{id}.ass`, and `subs/{id}.vtt` of a text subtitle | text | always held (8 MiB at most) and cleaned of the pass, whatever its type; asked for whole |
+| the segments (`….m4s`), the init segments (`init.mp4`), the progressive `play`, `trickplay/sprite-N.jpg` | media bytes | a video's, an audio track's (not a playlist's) or a picture's bytes as they come, unread, of any size, the TV's `Range` passed on; any other type held and cleaned as text |
+| `subs/{id}.vtt` of a bitmap subtitle (PGS, VobSub, DVB), `fonts/{id}.{ext}` | file bytes | the file as it comes, unread, of any size, when it is of its own types (`application/pgs`, `application/x-vobsub`, `application/dvb-subtitles`; a font type or `application/octet-stream`); any other type held and cleaned as text; asked for whole |
+| `poster`, `backdrop` (katalog-manager's) | picture | a picture's bytes as they come, watched for the pass, which went there in `?stream=`; any other type held and cleaned as text; asked for whole |
 
 - Which of a title's subtitles is a bitmap's is what the catalog recorded
   for its format (`pgs`, `vobsub`, `dvb`) when the pass was made, and the
   session keeps it; what upstream says of an answer does not change it.
-- Bytes that go as they come are watched for the upstream pass: the last
-  few are held back until the next are seen, and an answer found to hold any
-  piece of the pass is `502`, or cut off where bytes of it went out, before
-  that piece.
+- Media and file bytes are not read: they go to the TV as chino-stream sends
+  them, with no copy and nothing held back.
+- A picture is watched: its last few bytes are held back until the next are
+  seen, and one found to hold any piece of the pass is `502`, or cut off
+  where bytes of it went out, before that piece.
+- An answer that would go as it comes but comes with a `Content-Encoding`
+  (other than `identity`) is `502`: it can't be read, and nothing of it goes
+  to the TV.
 - A held answer that is a part (`206`, a `Content-Range`,
   `multipart/byteranges`), compressed, longer than 8 MiB, or holding the pass
   in a form the cleaning can't take out (percent-encoded, character by
   character among them) is answered `502`, and nothing of it goes to the TV.
 - No response header holds the upstream pass: a header that holds a piece
-  of it, as it is or percent-encoded, is dropped (an `ETag` made of the
-  address, for one).
+  of it, as it is or percent-encoded, is dropped.
+- Upstream's `401`, a refusal of chino-api's own pass, is `502 playback
+  unavailable` to the TV: the TV's session is not what was refused, and it
+  goes on.
+- Each answer refused or cut off, and each one the pass was taken out of, is
+  logged on one line with its route and the session's number, never the
+  pass, and counted: `chino_api_cast_answers_refused_total` by route and
+  `reason` (`pass`, `pass_cut`, `part`, `encoded`, `too_long`,
+  `upstream_refused`), and `chino_api_cast_pass_cleaned_total` by route and
+  where (`body`, `header`). With chino-stream as it is, each is a fault
+  upstream.
 - The TV's `Range` goes upstream only on the routes of media bytes;
   `If-Range` goes upstream on none.
 - The path parameters that go upstream take only the shapes chino-stream
@@ -947,7 +978,12 @@ decided by its route, never by the type upstream gives it:
 - The upstream pass's 5 to 10 minutes are counted by chino-api's clock and
   checked by chino-stream's: a clock of chino-stream's ahead by more than a
   few minutes makes its requests fail late in each window, as `401`s
-  upstream.
+  upstream (`502` to the TV).
+- A chino-stream older than the header pass refuses every request of a cast
+  session, `401` upstream and `502` to the TV, until one that takes it
+  serves: the two are released together.
+- katalog-manager does not read the item mark: the pass it gets opens any
+  title's pictures there, for its 5 to 10 minutes.
 
 Every answer under `/api/v1/cast/` is `Cache-Control: private` (`no-store`
 where it carries a credential), upstream's `public` replaced, and

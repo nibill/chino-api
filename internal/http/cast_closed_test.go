@@ -64,20 +64,53 @@ func (o *castOrigin) take() []*http.Request {
 	return out
 }
 
-// passOf is the upstream pass of the one request got holds; it fails t for
-// none or more.
+// passOf is the upstream pass of the one request got holds: chino-stream's
+// in its "Authorization: Stream" header and in no query, katalog-manager's
+// (a picture's) in its ?stream= and no header. It fails t for none, a pass
+// in the other place, or more requests.
 func passOf(t *testing.T, what string, got []*http.Request) string {
 	t.Helper()
-	if len(got) != 1 || got[0].URL.Query().Get("stream") == "" {
-		t.Fatalf("%s: upstream got %d requests, want one with a pass", what, len(got))
+	if len(got) != 1 {
+		t.Fatalf("%s: upstream got %d requests, want one", what, len(got))
 	}
-	return got[0].URL.Query().Get("stream")
+	r := got[0]
+	if strings.HasPrefix(r.URL.Path, "/api/artwork/") {
+		if r.URL.Query().Get("stream") == "" || r.Header.Get("Authorization") != "" {
+			t.Fatalf("%s: katalog-manager got no pass in ?stream= alone", what)
+		}
+		return r.URL.Query().Get("stream")
+	}
+	if streamPassOf(r) == "" || r.URL.Query().Has("stream") {
+		t.Fatalf("%s: chino-stream got no pass in its header alone", what)
+	}
+	return streamPassOf(r)
 }
 
-// castPlaylistOf is a master playlist as chino-stream writes one for r: the
-// request's query copied into each of its addresses.
+// streamPassOf is the pass of r's "Authorization: Stream" header; "" for
+// none.
+func streamPassOf(r *http.Request) string {
+	p, _ := streamHeaderPass(r)
+	return p
+}
+
+// upstreamPassOf is the pass r came upstream with: in its header, or a
+// picture's in ?stream=.
+func upstreamPassOf(r *http.Request) string {
+	if p := streamPassOf(r); p != "" {
+		return p
+	}
+	return r.URL.Query().Get("stream")
+}
+
+// castPlaylistOf is a master playlist as a chino-stream that wrote its pass
+// into its answers would write one for r, as one before e36d558b did for a
+// pass in ?stream=: the pass and the request's query copied into each of its
+// addresses. The cleaning of a text answer is tested with it.
 func castPlaylistOf(r *http.Request) string {
 	q := r.URL.RawQuery
+	if p := streamPassOf(r); p != "" {
+		q = strings.TrimSuffix("stream="+p+"&"+q, "&")
+	}
 	return "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv0/playlist.m3u8?" + q + "\n#EXT-X-STREAM-INF:BANDWIDTH=2\nv1/playlist.m3u8?" + q + "\n"
 }
 
@@ -133,12 +166,12 @@ func TestARangeOfACastSessionsTextGetsNoPartOfItsPass(t *testing.T) {
 		http.ServeContent(w, r, "", time.Unix(1700000000, 0), strings.NewReader(castPlaylistOf(r)))
 	})
 	h := cw.routerOn(t, cw.st, origin.URL, origin.URL)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	origin.take()
 
 	ranges := []string{"bytes=0-3,10-400", "bytes=0-70", "bytes=71-"}
-	for _, path := range []string{"/api/v1/cast/items/film/play/master.m3u8", "/api/v1/cast/items/film/play/high/index.m3u8",
-		"/api/v1/cast/items/film/play/v0/playlist.m3u8", "/api/v1/cast/items/film/play/info", "/api/v1/cast/play/subs/sub-film.vtt"} {
+	for _, path := range []string{"/api/v1/cast/items/" + castFilm + "/play/master.m3u8", "/api/v1/cast/items/" + castFilm + "/play/high/index.m3u8",
+		"/api/v1/cast/items/" + castFilm + "/play/v0/playlist.m3u8", "/api/v1/cast/items/" + castFilm + "/play/info", "/api/v1/cast/play/subs/sub-" + castFilm + ".vtt"} {
 		for _, rng := range ranges {
 			header := castHeader(session)
 			header.Set("Range", rng)
@@ -160,7 +193,7 @@ func TestARangeOfACastSessionsTextGetsNoPartOfItsPass(t *testing.T) {
 	for _, rng := range ranges {
 		header := castHeader(session)
 		header.Set("Range", rng)
-		w := do(h, "GET", "/api/v1/cast/items/film/play/high/init.mp4", header)
+		w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/high/init.mp4", header)
 		got := origin.take()
 		pass := passOf(t, rng, got)
 		if got[0].Header.Get("Range") != rng {
@@ -176,12 +209,12 @@ func TestARangeOfACastSessionsTextGetsNoPartOfItsPass(t *testing.T) {
 	// parts of one come as multipart/byteranges, which is not passed on.
 	header := castHeader(session)
 	header.Set("Range", "bytes=0-3")
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/v0/seg-00001.m4s", header); w.Code != http.StatusPartialContent ||
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/v0/seg-00001.m4s", header); w.Code != http.StatusPartialContent ||
 		w.Body.String() != castSegment[:4] || w.Header().Get("Content-Range") != "bytes 0-3/"+strconv.Itoa(len(castSegment)) {
 		t.Errorf("a range of a segment: %d %q %q", w.Code, w.Header().Get("Content-Range"), w.Body)
 	}
 	header.Set("Range", "bytes=0-3,8-12")
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/v0/seg-00001.m4s", header); w.Code != http.StatusBadGateway {
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/v0/seg-00001.m4s", header); w.Code != http.StatusBadGateway {
 		t.Errorf("several ranges of a segment: %d %q, want 502", w.Code, w.Body)
 	}
 	origin.take()
@@ -190,7 +223,8 @@ func TestARangeOfACastSessionsTextGetsNoPartOfItsPass(t *testing.T) {
 // What chino-api passes to the TV as it comes is a video's, an audio
 // track's, a picture's or a font's bytes alone: a playlist under any other
 // name, an answer of no type, of a type ProxyStream turns into
-// application/octet-stream or of any other is cleaned, on every route. A
+// application/octet-stream (but on a font's route) or of any other is
+// cleaned, on every route. A
 // body that has to be cleaned and comes compressed is cleaned where Go's
 // transport asked for the compression and undid it, and 502 where it did not
 // (an encoding it did not ask for, a gzip it did not ask for because a range
@@ -229,21 +263,23 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 		mu.Unlock()
 	}
 	h := cw.routerOn(t, cw.st, origin.URL, origin.URL)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	origin.take()
 
 	for _, ty := range []string{"application/vnd.apple.mpegurl", "application/mpegurl", "application/x-mpegURL", "audio/mpegurl",
 		"audio/x-mpegurl", "application/octet-stream", "", "text/html", "text/plain", "image/svg+xml", "application/dash+xml",
 		"application/json", "application/x-unknown", "video/x-thing+xml", "not a type;;"} {
 		answer(ty, "")
-		for _, path := range []string{"/api/v1/cast/items/film/play/master.m3u8", "/api/v1/cast/items/film/play/v0/seg-00001.m4s",
-			"/api/v1/cast/items/film/poster", "/api/v1/cast/play/fonts/font-film.woff2"} {
+		for _, path := range []string{"/api/v1/cast/items/" + castFilm + "/play/master.m3u8", "/api/v1/cast/items/" + castFilm + "/play/v0/seg-00001.m4s",
+			"/api/v1/cast/items/" + castFilm + "/poster", "/api/v1/cast/play/fonts/font-" + castFilm + ".woff2"} {
 			w := do(h, "GET", path, castHeader(session))
-			pass := passOf(t, path, origin.take())
+			got := origin.take()
+			pass := passOf(t, path, got)
 			// A font's route passes application/octet-stream, which
 			// ProxyStream makes of every type it does not serve, as a
-			// font's file, watched: this one holds the pass, and is 502.
-			if strings.HasPrefix(path, "/api/v1/cast/play/fonts/") && w.Code == http.StatusBadGateway && !holdsPass(w.Body.String(), pass) {
+			// font's file: unread, as it came.
+			if strings.HasPrefix(path, "/api/v1/cast/play/fonts/") && w.Code == http.StatusOK && w.Body.String() == castPlaylistOf(got[0]) &&
+				w.Header().Get("Content-Type") == "application/octet-stream" {
 				continue
 			}
 			if w.Code != http.StatusOK || w.Body.String() != castCleanPlaylist || holdsPass(w.Body.String(), pass) {
@@ -254,7 +290,7 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 
 	// gzip that the transport asked for and undid: cleaned.
 	answer("application/vnd.apple.mpegurl", "gzip if asked")
-	w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(session))
+	w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(session))
 	got := origin.take()
 	pass := passOf(t, "gzip", got)
 	if !strings.Contains(got[0].Header.Get("Accept-Encoding"), "gzip") {
@@ -265,10 +301,10 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 	}
 	// Compressed as nobody asked: 502, nothing of it out.
 	for _, c := range []struct{ enc, path, rng string }{
-		{"br", "/api/v1/cast/items/film/play/master.m3u8", ""},
-		{"deflate", "/api/v1/cast/items/film/play/info", ""},
-		{"gzip, br", "/api/v1/cast/items/film/play/high/index.m3u8", ""},
-		{"gzip", "/api/v1/cast/items/film/play/high/init.mp4", "bytes=0-"},
+		{"br", "/api/v1/cast/items/" + castFilm + "/play/master.m3u8", ""},
+		{"deflate", "/api/v1/cast/items/" + castFilm + "/play/info", ""},
+		{"gzip, br", "/api/v1/cast/items/" + castFilm + "/play/high/index.m3u8", ""},
+		{"gzip", "/api/v1/cast/items/" + castFilm + "/play/high/init.mp4", "bytes=0-"},
 	} {
 		answer("application/vnd.apple.mpegurl", c.enc)
 		header := castHeader(session)
@@ -282,11 +318,17 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 		}
 	}
 	// A playlist that holds the pass, under a media type on a route of
-	// bytes, goes out as bytes, watched, and is refused.
+	// bytes, goes out as bytes: chino-stream's unread, as it came; a
+	// picture's, watched, refused.
 	answer("video/mp4", "")
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/v0/seg-00001.m4s", castHeader(session)); w.Code != http.StatusBadGateway ||
-		holdsPass(w.Body.String(), passOf(t, "a segment", origin.take())) {
-		t.Errorf("a segment that holds the pass: %d %q, want 502", w.Code, w.Body)
+	w = do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/v0/seg-00001.m4s", castHeader(session))
+	if got := origin.take(); len(got) != 1 || w.Code != http.StatusOK || w.Body.String() != castPlaylistOf(got[0]) {
+		t.Errorf("a segment: %d %q, want it as it came", w.Code, w.Body)
+	}
+	answer("image/jpeg", "")
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/poster", castHeader(session)); w.Code != http.StatusBadGateway ||
+		holdsPass(w.Body.String(), passOf(t, "a picture", origin.take())) {
+		t.Errorf("a picture that holds the pass: %d %q, want 502", w.Code, w.Body)
 	}
 }
 
@@ -295,7 +337,7 @@ func TestACastAnswerOfAnyTypeButMediaIsCleaned(t *testing.T) {
 func TestACastAnswerQuotingThePassAnyHowIsCleaned(t *testing.T) {
 	cw := newCastWorld(t)
 	origin := newCastOrigin(t, func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Query().Get("stream")
+		p := upstreamPassOf(r)
 		if strings.HasSuffix(r.URL.Path, "/info") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"bare":"` + p + `","next":"/x?next=%2Fplay%3Fstream%3D` + p + `&a=1","said":"pass ` + p + ` given"}`))
@@ -305,11 +347,11 @@ func TestACastAnswerQuotingThePassAnyHowIsCleaned(t *testing.T) {
 		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID=\"k\",VALUE=\"" + p + "\"\nv0/playlist.m3u8?next=%2Fplay%3Fstream%3D" + p + "\n"))
 	})
 	h := cw.routerOn(t, cw.st, origin.URL, origin.URL)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	origin.take()
 	for path, want := range map[string]string{
-		"/api/v1/cast/items/film/play/info":        `{"bare":"","next":"/x?next=%2Fplay%3Fstream%3D&a=1","said":"pass  given"}`,
-		"/api/v1/cast/items/film/play/master.m3u8": "#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID=\"k\",VALUE=\"\"\nv0/playlist.m3u8?next=%2Fplay%3Fstream%3D\n",
+		"/api/v1/cast/items/" + castFilm + "/play/info":        `{"bare":"","next":"/x?next=%2Fplay%3Fstream%3D&a=1","said":"pass  given"}`,
+		"/api/v1/cast/items/" + castFilm + "/play/master.m3u8": "#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID=\"k\",VALUE=\"\"\nv0/playlist.m3u8?next=%2Fplay%3Fstream%3D\n",
 	} {
 		w := do(h, "GET", path, castHeader(session))
 		pass := passOf(t, path, origin.take())
@@ -327,18 +369,18 @@ func TestACastSessionsPathsTakeOnlyTheShapesUpstreamServes(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
-	session := castOf(t, h, sender, "film")
+	session := castOf(t, h, sender, castFilm)
 	cw.up.take()
 	for _, path := range []string{
-		"/api/v1/cast/items/film/play/%2E%2E%2Fother%2Fv0/index.m3u8",
-		"/api/v1/cast/items/film/play/%252E%252E%252Fother/index.m3u8",
-		"/api/v1/cast/items/film/play/../index.m3u8",
-		"/api/v1/cast/items/film/play/subtitles/%2E%2E%2F%2E%2E%2Fsubs%2Fsub-other.vtt",
-		"/api/v1/cast/items/film/play/%2E%2E/init.mp4",
-		"/api/v1/cast/items/film/play/high%2F..%2F..%2Fother%2Fhigh/1.m4s",
-		"/api/v1/cast/items/film/play/high./index.m3u8",
-		"/api/v1/cast/items/film/play/subtitles/-1.vtt",
-		"/api/v1/cast/items/film/play/subtitles/1%2E.vtt",
+		"/api/v1/cast/items/" + castFilm + "/play/%2E%2E%2Fother%2Fv0/index.m3u8",
+		"/api/v1/cast/items/" + castFilm + "/play/%252E%252E%252Fother/index.m3u8",
+		"/api/v1/cast/items/" + castFilm + "/play/../index.m3u8",
+		"/api/v1/cast/items/" + castFilm + "/play/subtitles/%2E%2E%2F%2E%2E%2Fsubs%2Fsub-" + castOther + ".vtt",
+		"/api/v1/cast/items/" + castFilm + "/play/%2E%2E/init.mp4",
+		"/api/v1/cast/items/" + castFilm + "/play/high%2F..%2F..%2Fother%2Fhigh/1.m4s",
+		"/api/v1/cast/items/" + castFilm + "/play/high./index.m3u8",
+		"/api/v1/cast/items/" + castFilm + "/play/subtitles/-1.vtt",
+		"/api/v1/cast/items/" + castFilm + "/play/subtitles/1%2E.vtt",
 	} {
 		if w := do(h, "GET", path, castHeader(session)); w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s: %d %q, want no route", path, w.Code, w.Body)
@@ -348,26 +390,26 @@ func TestACastSessionsPathsTakeOnlyTheShapesUpstreamServes(t *testing.T) {
 		}
 	}
 	// The sender's own route of a stream index is held to digits too.
-	if w := do(h, "GET", "/api/v1/items/film/play/subtitles/%2E%2E%2F%2E%2E%2Fsubs%2Fsub-other.vtt", sender); w.Code != http.StatusNotFound {
+	if w := do(h, "GET", "/api/v1/items/"+castFilm+"/play/subtitles/%2E%2E%2F%2E%2E%2Fsubs%2Fsub-"+castOther+".vtt", sender); w.Code != http.StatusNotFound {
 		t.Errorf("the sender's route of a stream index: %d %q", w.Code, w.Body)
 	}
 	if got := cw.up.take(); len(got) != 0 {
 		t.Errorf("the sender's route of a stream index went upstream as %+v", got)
 	}
 	for path, upstream := range map[string]string{
-		"high/index.m3u8":        "/api/play/film/high/index.m3u8",
-		"low/7.m4s":              "/api/play/film/low/7.m4s",
-		"copy/init.mp4":          "/api/play/film/copy/init.mp4",
-		"video/index.m3u8":       "/api/play/film/video/index.m3u8",
-		"audiocopy1/3.m4s":       "/api/play/film/audiocopy1/3.m4s",
-		"surround12/init.mp4":    "/api/play/film/surround12/init.mp4",
-		"subtitles/12.vtt":       "/api/play/film/subtitles/12.vtt",
-		"audio/2/index.m3u8":     "/api/play/film/audio/2/index.m3u8",
-		"a1/seg-00002.m4s":       "/api/play/film/a1/seg-00002.m4s",
-		"s3/seg-00004.vtt":       "/api/play/film/s3/seg-00004.vtt",
-		"trickplay/sprite-2.jpg": "/api/play/film/trickplay/sprite-2.jpg",
+		"high/index.m3u8":        "/api/play/" + castFilm + "/high/index.m3u8",
+		"low/7.m4s":              "/api/play/" + castFilm + "/low/7.m4s",
+		"copy/init.mp4":          "/api/play/" + castFilm + "/copy/init.mp4",
+		"video/index.m3u8":       "/api/play/" + castFilm + "/video/index.m3u8",
+		"audiocopy1/3.m4s":       "/api/play/" + castFilm + "/audiocopy1/3.m4s",
+		"surround12/init.mp4":    "/api/play/" + castFilm + "/surround12/init.mp4",
+		"subtitles/12.vtt":       "/api/play/" + castFilm + "/subtitles/12.vtt",
+		"audio/2/index.m3u8":     "/api/play/" + castFilm + "/audio/2/index.m3u8",
+		"a1/seg-00002.m4s":       "/api/play/" + castFilm + "/a1/seg-00002.m4s",
+		"s3/seg-00004.vtt":       "/api/play/" + castFilm + "/s3/seg-00004.vtt",
+		"trickplay/sprite-2.jpg": "/api/play/" + castFilm + "/trickplay/sprite-2.jpg",
 	} {
-		w := do(h, "GET", "/api/v1/cast/items/film/play/"+path, castHeader(session))
+		w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/"+path, castHeader(session))
 		got := cw.up.take()
 		if w.Code != http.StatusOK || len(got) != 1 || got[0].path != upstream {
 			t.Errorf("%s: %d, upstream got %+v, want %s", path, w.Code, got, upstream)
@@ -383,7 +425,7 @@ func TestACastSessionsPathsTakeOnlyTheShapesUpstreamServes(t *testing.T) {
 func TestACastSessionsAnswersAreKeptByNoSharedCache(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	cw.up.take()
 	only := func(what string, w *httptest.ResponseRecorder, want string) {
 		t.Helper()
@@ -396,24 +438,24 @@ func TestACastSessionsAnswersAreKeptByNoSharedCache(t *testing.T) {
 	}
 	routes := castRoutesOfATitle(t, h)
 	for _, rt := range routes {
-		path := castPathOf(rt[1], "film")
+		path := castPathOf(rt[1], castFilm)
 		w := do(h, rt[0], path, castHeader(session))
 		only(rt[0]+" "+path, w, "private")
 		for _, g := range cw.up.take() {
-			if holdsPass(w.Body.String(), g.stream) {
+			if holdsPass(w.Body.String(), g.pass) {
 				t.Errorf("%s %s holds the upstream pass: %q", rt[0], path, w.Body)
 			}
 		}
 	}
-	for _, path := range []string{"/api/v1/cast/items/film/play/v0/seg-00001.m4s", "/api/v1/cast/items/film/poster"} {
+	for _, path := range []string{"/api/v1/cast/items/" + castFilm + "/play/v0/seg-00001.m4s", "/api/v1/cast/items/" + castFilm + "/poster"} {
 		w := do(h, "GET", path, castHeader(session))
 		if w.Code != http.StatusOK {
 			t.Errorf("%s: %d", path, w.Code)
 		}
 		only(path+", public upstream", w, "private")
 	}
-	only("a request of no session", do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", nil), "private")
-	only("a request of an ended session", do(h, "GET", "/api/v1/cast/items/film", castHeader("csess_"+strings.Repeat("A", 43))), "private")
+	only("a request of no session", do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", nil), "private")
+	only("a request of an ended session", do(h, "GET", "/api/v1/cast/items/"+castFilm, castHeader("csess_"+strings.Repeat("A", 43))), "private")
 	only("the playback events", send(h, "POST", "/api/v1/cast/play/events", castHeader(session), `{"sessionId":"s","events":[]}`), "private")
 	only("the session", do(h, "GET", "/api/v1/cast/session", castHeader(session)), "no-store")
 	cw.up.take()
@@ -427,12 +469,12 @@ func TestTheSenderEndsTheCast(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender, other := bearerWith(t, cw.is, "sender-1", nil), bearerWith(t, cw.is, "other-1", nil)
-	film, episode := castOf(t, h, sender, "film"), castOf(t, h, sender, "e1")
-	pending := mintCastPass(t, h, sender, "film")
-	theirs := castOf(t, h, other, "film")
+	film, episode := castOf(t, h, sender, castFilm), castOf(t, h, sender, castE1)
+	pending := mintCastPass(t, h, sender, castFilm)
+	theirs := castOf(t, h, other, castFilm)
 	live := func(what, session string, want bool) {
 		t.Helper()
-		w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(session))
+		w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(session))
 		if want && w.Code != http.StatusOK {
 			t.Errorf("%s: %d %q, want it going on", what, w.Code, w.Body)
 		}
@@ -447,7 +489,7 @@ func TestTheSenderEndsTheCast(t *testing.T) {
 			t.Errorf("the end with %s: %d %q, want 401", name, w.Code, w.Body)
 		}
 	}
-	w := do(h, "DELETE", "/api/v1/me/cast-sessions?item=film", sender)
+	w := do(h, "DELETE", "/api/v1/me/cast-sessions?item="+castFilm, sender)
 	if w.Code != http.StatusNoContent || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("the end of the film's: %d %q", w.Code, w.Body)
 	}
@@ -466,7 +508,7 @@ func TestTheSenderEndsTheCast(t *testing.T) {
 		t.Errorf("%d of the sender's sessions go on or keep their answers", n)
 	}
 	// And a new cast after it.
-	live("a new session", castOf(t, h, sender, "film"), true)
+	live("a new session", castOf(t, h, sender, castFilm), true)
 }
 
 // The limit is counted before the work: a pass past it asks the catalog and
@@ -476,11 +518,11 @@ func TestTheEleventhCastPassAsksNothingUpstream(t *testing.T) {
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
 	for range store.CastPassesPerMinute {
-		mintCastPass(t, h, sender, "film")
+		mintCastPass(t, h, sender, castFilm)
 	}
 	cw.up.take()
 	asked := cw.kat.questions()
-	refusedWith(t, "the 11th pass", send(h, "POST", "/api/v1/me/items/film/cast-pass", sender, ""), http.StatusTooManyRequests, "cast_pass_limit")
+	refusedWith(t, "the 11th pass", send(h, "POST", "/api/v1/me/items/"+castFilm+"/cast-pass", sender, ""), http.StatusTooManyRequests, "cast_pass_limit")
 	if got := cw.kat.questions() - asked; got != 0 {
 		t.Errorf("the 11th pass asked the catalog %d times", got)
 	}
@@ -511,7 +553,7 @@ func TestCastPassesAreLimitedUnderParallelMints(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				codes[i] = send(pods[i%2], "POST", "/api/v1/me/items/film/cast-pass", sender, "").Code
+				codes[i] = send(pods[i%2], "POST", "/api/v1/me/items/"+castFilm+"/cast-pass", sender, "").Code
 			}()
 		}
 		close(start)
@@ -539,11 +581,11 @@ func TestCastPassesAreLimitedUnderParallelMints(t *testing.T) {
 func TestAnAccountHasFourCastSessionsAtMost(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
-	theirs := castOf(t, h, bearerWith(t, cw.is, "other-1", nil), "film")
+	theirs := castOf(t, h, bearerWith(t, cw.is, "other-1", nil), castFilm)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
 	var sessions []string
 	for range store.CastSessionsLive + 1 {
-		sessions = append(sessions, castOf(t, h, sender, "film"))
+		sessions = append(sessions, castOf(t, h, sender, castFilm))
 	}
 	refusedWith(t, "the oldest session", do(h, "GET", "/api/v1/cast/session", castHeader(sessions[0])), http.StatusUnauthorized, "cast_session_invalid")
 	for i, s := range append(sessions[1:], theirs) {
@@ -571,7 +613,7 @@ func TestCastTradesAtOnceLeaveFourSessions(t *testing.T) {
 		sender := bearerWith(t, cw.is, user, nil)
 		var passes []string
 		for range 8 {
-			passes = append(passes, mintCastPass(t, pods[0], sender, "film"))
+			passes = append(passes, mintCastPass(t, pods[0], sender, castFilm))
 		}
 		codes := make([]int, len(passes))
 		start := make(chan struct{})
@@ -610,22 +652,22 @@ func TestCastRowsGoADayAfterAndTheirAnswersSooner(t *testing.T) {
 		return cw.count(t, `SELECT count(*) FROM `+table+` WHERE `+column+` = $1 AND answers IS NOT NULL`, hashOf(v))
 	}
 
-	traded := mintCastPass(t, h, sender, "film")
+	traded := mintCastPass(t, h, sender, castFilm)
 	live := castSessionOf(t, h, traded)
 	if answers("cast_passes", "pass_hash", traded) != 0 || answers("cast_sessions", "session_hash", live) != 1 {
 		t.Errorf("after the trade: the pass keeps its answers, or the session has none")
 	}
-	ended := castOf(t, h, sender, "film")
+	ended := castOf(t, h, sender, castFilm)
 	do(h, "DELETE", "/api/v1/cast/session", castHeader(ended))
 	if answers("cast_sessions", "session_hash", ended) != 0 {
 		t.Errorf("an ended session keeps its answers")
 	}
-	ranOut := castOf(t, h, sender, "e1")
+	ranOut := castOf(t, h, sender, castE1)
 	cw.exec(t, `UPDATE cast_sessions SET expires_at = now() - interval '1 minute' WHERE session_hash = $1`, hashOf(ranOut))
-	late, fresh := mintCastPass(t, h, sender, "film"), mintCastPass(t, h, sender, "film")
+	late, fresh := mintCastPass(t, h, sender, castFilm), mintCastPass(t, h, sender, castFilm)
 	cw.exec(t, `UPDATE cast_passes SET created_at = created_at - interval '61 seconds' WHERE pass_hash = $1`, hashOf(late))
-	oldPass := mintCastPass(t, h, bearerWith(t, cw.is, "other-1", nil), "film")
-	old := castSessionOf(t, h, mintCastPass(t, h, bearerWith(t, cw.is, "other-1", nil), "film"))
+	oldPass := mintCastPass(t, h, bearerWith(t, cw.is, "other-1", nil), castFilm)
+	old := castSessionOf(t, h, mintCastPass(t, h, bearerWith(t, cw.is, "other-1", nil), castFilm))
 	cw.exec(t, `UPDATE cast_passes SET created_at = created_at - interval '25 hours' WHERE user_id = 'other-1'`)
 	cw.exec(t, `UPDATE cast_sessions SET created_at = created_at - interval '25 hours', expires_at = expires_at - interval '25 hours'
 		WHERE session_hash = $1`, hashOf(old))
@@ -648,7 +690,7 @@ func TestCastRowsGoADayAfterAndTheirAnswersSooner(t *testing.T) {
 	if answers("cast_passes", "pass_hash", fresh) != 1 || answers("cast_sessions", "session_hash", live) != 1 {
 		t.Errorf("a pass in time or a live session lost its answers")
 	}
-	if w := do(h, "GET", "/api/v1/cast/items/film", castHeader(live)); w.Code != http.StatusOK || answerOf(t, w)["id"] != "film" {
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm, castHeader(live)); w.Code != http.StatusOK || answerOf(t, w)["id"] != castFilm {
 		t.Errorf("the live session's detail after the sweep: %d %q", w.Code, w.Body)
 	}
 	refusedWith(t, "the late pass after the sweep", tradeCastPass(h, late), http.StatusGone, "cast_pass_expired")
@@ -666,18 +708,18 @@ func TestACastSessionsUpstreamPassIsGoodForMinutes(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
-	session := castOf(t, h, sender, "film")
+	session := castOf(t, h, sender, castFilm)
 	cw.up.take()
 	master := func(session string) string {
 		t.Helper()
-		if w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(session)); w.Code != http.StatusOK {
+		if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(session)); w.Code != http.StatusOK {
 			t.Fatalf("the master: %d %q", w.Code, w.Body)
 		}
 		got := cw.up.take()
 		if len(got) != 1 {
 			t.Fatalf("upstream got %+v", got)
 		}
-		return got[0].stream
+		return got[0].pass
 	}
 
 	t0 := pinCastClock(t, time.Now().Truncate(castWindow).Add(time.Minute))
@@ -699,7 +741,7 @@ func TestACastSessionsUpstreamPassIsGoodForMinutes(t *testing.T) {
 		t.Fatalf("stop: %d %q", w.Code, w.Body)
 	}
 	pinCastClock(t, stopped.Add(time.Minute))
-	refusedWith(t, "the master after the stop", do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(session)),
+	refusedWith(t, "the master after the stop", do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(session)),
 		http.StatusUnauthorized, "cast_session_invalid")
 	if got := cw.up.take(); len(got) != 0 {
 		t.Errorf("an ended session went upstream: %+v", got)
@@ -709,7 +751,7 @@ func TestACastSessionsUpstreamPassIsGoodForMinutes(t *testing.T) {
 	}
 
 	// A session that ends sooner than the window: its pass runs out with it.
-	soon := castOf(t, h, sender, "film")
+	soon := castOf(t, h, sender, castFilm)
 	cw.up.take()
 	cw.exec(t, `UPDATE cast_sessions SET expires_at = now() + interval '3 minutes' WHERE session_hash = $1`, hashOf(soon))
 	pinCastClock(t, time.Now())

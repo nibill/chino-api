@@ -19,6 +19,7 @@ import (
 	"github.com/zaentrum/chino-api/internal/auth"
 	"github.com/zaentrum/chino-api/internal/katalog"
 	"github.com/zaentrum/chino-api/internal/logline"
+	"github.com/zaentrum/chino-api/internal/metrics"
 	"github.com/zaentrum/chino-api/internal/store"
 )
 
@@ -44,12 +45,16 @@ import (
 //
 // chino-stream and katalog-manager know no session: a media request of the
 // session goes to them with an upstream pass of chino-api's (castUpstream,
-// auth.Signer.MintCast), in its ?stream= as they take it, never the TV's,
-// good for minutes (castPassUntil), not for the session. chino-stream copies
-// that query into every address of a playlist it serves, so the answer is
-// cleaned of the pass before it goes to the TV (castWriter), and an answer
-// that can't be cleaned whole is not passed on: the TV never holds a
-// credential that opens more than its title.
+// auth.Signer.MintCast), never the TV's, held to the session's title by its
+// item mark and good for minutes (castPassUntil), not for the session. It
+// goes to chino-stream in "Authorization: Stream <pass>", which chino-stream
+// copies into no answer, and to katalog-manager, for the title's pictures,
+// in its ?stream=, the one place katalog-manager takes a pass. What comes
+// back is still read where the pass could show (castWriter): a text answer
+// and every answer's header are cleaned of it, a picture is watched for it,
+// and an answer that can't be cleaned whole is not passed on; media and
+// file bytes from chino-stream go to the TV as they come, unread. The TV
+// never holds a credential that opens more than its title.
 
 // The codes of the cast routes' refusals (ADR-0023, part 4): what a TV app
 // shows, and hands the sender's phone to show under "details" (section
@@ -68,6 +73,7 @@ var (
 	castOtherTitle   = codeAnswer{Error: "cast_other_title", Detail: "the cast session is for another title"}
 	castCatalogGone  = codeAnswer{Error: "catalog_unavailable", Detail: catalogDetail}
 	castBadPassBody  = codeAnswer{Error: "cast_pass_missing", Detail: "the body is no JSON object with a cast_pass"}
+	castItemInvalid  = codeAnswer{Error: "cast_item_invalid", Detail: "the title's id is not of the catalog's shape, a lower-case UUID"}
 	castLimitRetryIn = "60"
 )
 
@@ -104,17 +110,33 @@ func castPath(path string) string {
 	return path
 }
 
+// castItemShape holds the route of a cast pass to a title id of the
+// catalog's shape (auth.CastItemID), spelt as chino-stream compares it with
+// its paths: any other is 400 cast_item_invalid, before the title gate asks
+// the catalog anything and before anything is signed.
+func castItemShape(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !auth.CastItemID(chi.URLParam(r, "id")) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusBadRequest, castItemInvalid)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // postCastPass -> POST /api/v1/me/items/{id}/cast-pass: a cast pass of the
 // signed-in sender's for the title id, good once and for
 // store.CastPassTTL. The title is the sender's to play, asked of the
 // catalog with the sender's bearer; what the TV is served of it is asked
-// now and kept with the pass. 201 {cast_pass, item_id, expires_at}; 404 for
-// a title there is not or the sender's cap does not allow, one answer for
-// both, as on every route of one title (the title gate, router.go); 429
-// cast_pass_limit past
-// store.CastPassesPerMinute a minute; 403 cast_pass_account for an account
-// whose rights a pass can't carry; 401 account_deleted; 503
-// cast_unavailable without a database.
+// now and kept with the pass. 201 {cast_pass, item_id, expires_at}; 400
+// cast_item_invalid for an id that is not of the catalog's shape
+// (castItemShape); 404 for a title there is not or the sender's cap does not
+// allow, one answer for both, as on every route of one title (the title
+// gate, router.go); 429 cast_pass_limit past store.CastPassesPerMinute a
+// minute; 403 cast_pass_account for an account whose rights a pass can't
+// carry; 401 account_deleted; 502 catalog_unavailable where the catalog
+// answers for another id; 503 cast_unavailable without a database.
 func postCastPass(st *store.Store, kc, streamKC *katalog.Client, signer *auth.Signer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -130,8 +152,12 @@ func postCastPass(st *store.Store, kc, streamKC *katalog.Client, signer *auth.Si
 		id := chi.URLParam(r, "id")
 		rights := auth.RightsFromContext(r.Context())
 		// A pass whose rights the upstream pass can't carry is refused now,
-		// not at the TV.
-		if _, err := signer.MintCast(userID, 0, rights, time.Now()); err != nil {
+		// not at the TV; so is one for an id of another shape than the
+		// catalog's, which castItemShape answered before.
+		if _, err := signer.MintCast(userID, 0, id, rights, time.Now()); errors.Is(err, auth.ErrCastItem) {
+			writeJSON(w, http.StatusBadRequest, castItemInvalid)
+			return
+		} else if err != nil {
 			slog.Warn("cast pass: none is made for an account whose rights a pass can't carry", "sub", logline.Quote(userID))
 			writeJSON(w, http.StatusForbidden, castPassAccount)
 			return
@@ -150,6 +176,13 @@ func postCastPass(st *store.Store, kc, streamKC *katalog.Client, signer *auth.Si
 		}
 		if it == nil {
 			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		if it.ID != id {
+			// The session's title is spelt one way: as the catalog spells
+			// it, which is how the path asked for it.
+			logFailure(r, "katalog-api", "a title asked for", errors.New("it answered for "+logline.Quote(it.ID)))
+			writeJSON(w, http.StatusBadGateway, castCatalogGone)
 			return
 		}
 		segs, err := segmentsOf(r.Context(), kc, streamKC, bearer, id)
@@ -492,32 +525,40 @@ func castPassUntil(now, end time.Time) time.Time {
 type castKind int
 
 const (
-	// castText is a route of text that chino-stream may copy the query
-	// into: a playlist, /info, a WebVTT, a styled original, a text
-	// subtitle. Its answer is asked for whole and always held and cleaned,
-	// whatever its type, maxHeld bytes at most.
+	// castText is a route of text: a playlist, /info, a WebVTT, a styled
+	// original, a text subtitle. Its answer is asked for whole and always
+	// held and cleaned, whatever its type, maxHeld bytes at most: where the
+	// pass would show if upstream ever wrote it into an answer.
 	castText castKind = iota
-	// castMedia is a route of media bytes: a segment, an init segment, the
-	// progressive file, a picture. Its range goes upstream; an answer of a
-	// type castPassedOn passes goes out as it comes, watched for the pass
-	// (castWriter); any other is held and cleaned as a text's.
+	// castMedia is a route of media bytes of chino-stream's: a segment, an
+	// init segment, the progressive file, a trickplay sprite. Its range goes
+	// upstream; an answer of a type castPassedOn passes goes out as it
+	// comes, unread; any other is held and cleaned as a text's.
 	castMedia
-	// castFile is a route of a file of bytes: a bitmap subtitle, a font. It
-	// is asked for whole; an answer of one of the route's own types goes out
-	// as it comes, watched for the pass, of any size; any other is held and
-	// cleaned as a text's.
+	// castFile is a route of a file of bytes of chino-stream's: a bitmap
+	// subtitle, a font. It is asked for whole; an answer of one of the
+	// route's own types goes out as it comes, unread, of any size; any other
+	// is held and cleaned as a text's.
 	castFile
+	// castPicture is a route of a title's picture, katalog-manager's, which
+	// takes the pass in its ?stream= alone. It is asked for whole; an answer
+	// of a type castPassedOn passes goes out as it comes, watched for the
+	// pass (castWriter), since the pass went in a query there; any other is
+	// held and cleaned as a text's.
+	castPicture
 )
 
 // castUpstream is the middleware of a cast session's media routes, those
 // of kind (castKind): the request goes upstream with an upstream pass of
-// the session's in its ?stream= (castPassUntil), and without anything of
-// the TV's credentials (its Authorization, a ?stream= or ?token= it sent);
-// the answer comes back cleaned of the pass (castWriter). The TV's Range
-// goes upstream only on a route of castMedia: a part of a text can't be
-// cleaned of a pass it holds a part of, and a file is watched whole.
-// If-Range goes upstream on none. passes are the types an answer of a
-// castMedia or castFile route goes out as it comes with; nil for castText.
+// the session's for its title (castPassUntil), in "Authorization: Stream"
+// (katalog.WithStreamPass), or for a castPicture in ?stream=, and without
+// anything of the TV's credentials (its Authorization, a ?stream= or ?token=
+// it sent, by their names as the query decodes them); the answer comes back
+// through castWriter. The TV's Range goes upstream only on a route of
+// castMedia: a part of a text can't be cleaned of a pass it holds a part of,
+// a file and a picture are asked for whole. If-Range goes upstream on none.
+// passes are the types an answer of a castMedia, castFile or castPicture
+// route goes out as it comes with; nil for castText.
 func castUpstream(signer *auth.Signer, kind castKind, passes func(contentType string) bool) func(http.Handler) http.Handler {
 	if kind == castText {
 		passes = nil
@@ -525,7 +566,7 @@ func castUpstream(signer *auth.Signer, kind castKind, passes func(contentType st
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c := castFrom(r.Context())
-			pass, err := signer.MintCast(c.UserID, c.ID, auth.RightsOfMarks(c.Marks), castPassUntil(castNow(), c.ExpiresAt))
+			pass, err := signer.MintCast(c.UserID, c.ID, c.ItemID, auth.RightsOfMarks(c.Marks), castPassUntil(castNow(), c.ExpiresAt))
 			if err != nil {
 				logError(r, "the upstream pass of a cast session", err)
 				http.Error(w, errPlayback, http.StatusInternalServerError)
@@ -533,15 +574,20 @@ func castUpstream(signer *auth.Signer, kind castKind, passes func(contentType st
 			}
 			up := r.Clone(r.Context())
 			q := up.URL.Query()
+			q.Del("stream")
 			q.Del("token")
-			q.Set("stream", pass)
+			if kind == castPicture {
+				q.Set("stream", pass)
+			} else {
+				up = up.WithContext(katalog.WithStreamPass(up.Context(), pass))
+			}
 			up.URL.RawQuery = q.Encode()
 			up.Header.Del("Authorization")
 			up.Header.Del("If-Range")
 			if kind != castMedia {
 				up.Header.Del("Range")
 			}
-			cw := newCastWriter(w, pass, passes)
+			cw := newCastWriter(w, r, c.ID, pass, passes, kind == castPicture)
 			defer func() {
 				if v := recover(); v != nil {
 					if v == http.ErrAbortHandler && cw.held {
@@ -614,34 +660,42 @@ var castBitmapFormats = []string{"pgs", "vobsub", "dvb"}
 // castWriter is the answer to a cast session's media request on its way to
 // the TV, Cache-Control private whatever upstream said, and without a
 // header that holds anything of secret (the upstream pass). An answer of a
-// type passes takes is passed through as it comes, watched for the pass: its
-// header and its bytes go out once they are known to hold none of it, the
-// last few held back until the next are seen, and an answer found to hold
-// it is 502, or cut off where bytes of it went out. Any other answer is
-// held, maxHeld bytes at most, and goes out with every trace of the pass
-// taken out of it (castClean); one that is a part (206, a Content-Range,
-// multipart/byteranges), encoded (a Content-Encoding but identity), longer
-// than maxHeld or holding the pass in a form castClean can't take out
-// (castHolds) is 502.
+// type passes takes is passed through as it comes: unread, or where watch
+// says so (a picture's), watched for the pass, its header and its bytes
+// going out once they are known to hold none of it, the last few held back
+// until the next are seen, and an answer found to hold it 502, or cut off
+// where bytes of it went out. One of those that comes encoded (a
+// Content-Encoding but identity), which can't be read, is 502. Any other
+// answer is held, maxHeld bytes at most, and goes out with every trace of
+// the pass taken out of it (castClean); one that is a part (206, a
+// Content-Range, multipart/byteranges), encoded, longer than maxHeld or
+// holding the pass in a form castClean can't take out (castHolds) is 502.
+// Upstream's 401, its refusal of chino-api's own pass, is 502 too: no fault
+// of the TV's session. What is refused or cut, and what the pass was taken
+// out of, is logged with the route and the session (never the pass) and
+// counted (metrics.CastAnswersRefused, metrics.CastPassCleaned).
 type castWriter struct {
 	w       http.ResponseWriter
+	r       *http.Request
+	session int64
 	secret  string
 	pieces  [][]byte // the pass's user part and its signature
-	keep    int      // how many bytes a passed answer holds back
+	keep    int      // how many bytes a watched answer holds back
 	passes  func(string) bool
+	watch   bool
 	code    int
 	held    bool
 	body    bytes.Buffer
 	over    bool
-	refused string
-	through bool   // passed through, watched
+	refused string // why a held answer is refused (castRefusals)
+	through bool   // passed through
 	out     bool   // the header went out
-	tail    []byte // the last bytes held back of a passed answer
-	leaked  bool   // a passed answer held the pass
+	tail    []byte // the last bytes held back of a watched answer
+	leaked  bool   // a watched answer held the pass
 }
 
-func newCastWriter(w http.ResponseWriter, secret string, passes func(string) bool) *castWriter {
-	c := &castWriter{w: w, secret: secret, passes: passes}
+func newCastWriter(w http.ResponseWriter, r *http.Request, session int64, secret string, passes func(string) bool, watch bool) *castWriter {
+	c := &castWriter{w: w, r: r, session: session, secret: secret, passes: passes, watch: watch}
 	user, sig, _ := strings.Cut(secret, ".")
 	for _, p := range []string{user, sig} {
 		if p != "" {
@@ -650,6 +704,18 @@ func newCastWriter(w http.ResponseWriter, secret string, passes func(string) boo
 		}
 	}
 	return c
+}
+
+// castRefusals are the reasons castWriter does not pass an answer on, by
+// the name metrics.CastAnswersRefused counts them by, as its log line says
+// them.
+var castRefusals = map[string]string{
+	"pass":             "holds the upstream pass in a form that can't be taken out; answered 502",
+	"pass_cut":         "holds the upstream pass after bytes of it went out; cut off",
+	"part":             "a part of it, which can't be cleaned; answered 502",
+	"encoded":          "encoded, which can't be read; answered 502",
+	"too_long":         "longer than what is held of it; answered 502",
+	"upstream_refused": "upstream's refusal of chino-api's own pass; answered 502",
 }
 
 // errCastUnclean is an answer that can't be cleaned, or holds the pass,
@@ -665,29 +731,41 @@ func (c *castWriter) WriteHeader(code int) {
 	c.code = code
 	h := c.w.Header()
 	h.Set("Cache-Control", "private")
+	cleaned := false
 	for name, vs := range h {
 		if slices.ContainsFunc(vs, func(v string) bool { return c.holds([]byte(v)) }) {
 			h.Del(name)
+			cleaned = true
 		}
 	}
-	if !bodiedStatus(code) {
+	if cleaned {
+		c.cleaned("header")
+	}
+	encoded := slices.ContainsFunc(h.Values("Content-Encoding"), func(v string) bool {
+		return v != "" && !strings.EqualFold(strings.TrimSpace(v), "identity")
+	})
+	switch {
+	case code == http.StatusUnauthorized:
+		c.held, c.refused = true, "upstream_refused"
+	case !bodiedStatus(code):
 		c.out = true
 		c.w.WriteHeader(code)
-		return
-	}
-	if c.passes != nil && c.passes(h.Get("Content-Type")) {
+	case c.passes != nil && c.passes(h.Get("Content-Type")) && encoded:
+		c.held, c.refused = true, "encoded"
+	case c.passes != nil && c.passes(h.Get("Content-Type")):
 		c.through = true
-		return
-	}
-	c.held = true
-	mt, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
-	switch {
-	case code == http.StatusPartialContent || h.Get("Content-Range") != "" || strings.HasPrefix(mt, "multipart/"):
-		c.refused = "a part of it"
-	case slices.ContainsFunc(h.Values("Content-Encoding"), func(v string) bool {
-		return v != "" && !strings.EqualFold(strings.TrimSpace(v), "identity")
-	}):
-		c.refused = "encoded"
+		if !c.watch {
+			c.header()
+		}
+	default:
+		c.held = true
+		mt, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
+		switch {
+		case code == http.StatusPartialContent || h.Get("Content-Range") != "" || strings.HasPrefix(mt, "multipart/"):
+			c.refused = "part"
+		case encoded:
+			c.refused = "encoded"
+		}
 	}
 }
 
@@ -696,7 +774,7 @@ func (c *castWriter) Write(b []byte) (int, error) {
 		c.WriteHeader(http.StatusOK)
 	}
 	switch {
-	case c.through:
+	case c.through && c.watch:
 		return c.pass(b)
 	case !c.held:
 		return c.w.Write(b)
@@ -709,9 +787,9 @@ func (c *castWriter) Write(b []byte) (int, error) {
 	return c.body.Write(b)
 }
 
-// pass sends b of a passed answer, watched: the bytes before the last keep
-// of what came so far go out once neither b nor where it joins what came
-// before holds a piece of the pass.
+// pass sends b of a watched answer: the bytes before the last keep of what
+// came so far go out once neither b nor where it joins what came before
+// holds a piece of the pass.
 func (c *castWriter) pass(b []byte) (int, error) {
 	if c.leaked {
 		return 0, errCastUnclean
@@ -805,17 +883,19 @@ func (c *castWriter) Flush() {
 	}
 }
 
-// finish sends what is left of the answer: a passed answer's last bytes, a
-// held one cleaned. One that can't be cleaned, or holds the pass, is 502
-// errPlayback, and logged; a passed one found to hold the pass after bytes
-// of it went out is cut off (http.ErrAbortHandler).
+// finish sends what is left of the answer: a watched answer's last bytes,
+// a held one cleaned. One that can't be cleaned, or holds the pass, is 502
+// errPlayback; a watched one found to hold the pass after bytes of it went
+// out is cut off (http.ErrAbortHandler). Each is logged and counted
+// (refusal).
 func (c *castWriter) finish() {
 	switch {
 	case c.through && c.leaked:
-		slog.Warn("chino-api: a cast session's answer from upstream holds the upstream pass; not passed on")
 		if c.out {
+			c.refusal("pass_cut")
 			panic(http.ErrAbortHandler)
 		}
+		c.refusal("pass")
 		c.refuse()
 	case c.through:
 		c.header()
@@ -823,24 +903,52 @@ func (c *castWriter) finish() {
 			_, _ = c.w.Write(c.tail)
 		}
 	case !c.held:
-	case c.over || c.refused != "":
-		why := "longer than what is held of it"
-		if c.refused != "" {
-			why = c.refused + ", which can't be cleaned"
-		}
-		slog.Warn("chino-api: a cast session's answer from upstream is " + why + "; answered 502")
+	case c.refused != "":
+		c.refusal(c.refused)
+		c.refuse()
+	case c.over:
+		c.refusal("too_long")
 		c.refuse()
 	default:
 		body := castClean(c.body.Bytes(), c.secret)
 		if c.holds(body) {
-			slog.Warn("chino-api: a cast session's answer from upstream holds the upstream pass in a form that can't be taken out; answered 502")
+			c.refusal("pass")
 			c.refuse()
 			return
+		}
+		if len(body) != c.body.Len() {
+			c.cleaned("body")
 		}
 		c.w.Header().Del("Content-Length")
 		c.w.WriteHeader(c.code)
 		_, _ = c.w.Write(body)
 	}
+}
+
+// castRouteOf is the route pattern r was routed by, as the metrics label
+// it; "unrouted" for none.
+func castRouteOf(r *http.Request) string {
+	if rc := chi.RouteContext(r.Context()); rc != nil && rc.RoutePattern() != "" {
+		return rc.RoutePattern()
+	}
+	return "unrouted"
+}
+
+// refusal logs and counts the answer's refusal for reason (castRefusals):
+// its route and its session, never the pass.
+func (c *castWriter) refusal(reason string) {
+	slog.Warn("chino-api: a cast session's answer from upstream is not passed on: "+castRefusals[reason],
+		"route", logline.Route(c.r), "cast_session", c.session, "reason", reason)
+	metrics.CastAnswersRefused.WithLabelValues(castRouteOf(c.r), reason).Inc()
+}
+
+// cleaned logs and counts an answer the pass was taken out of, where (its
+// "body" or a "header"): with the pass in a header upstream writes it into no
+// answer, so one that held it is a fault of upstream's.
+func (c *castWriter) cleaned(where string) {
+	slog.Warn("chino-api: a cast session's answer from upstream held the upstream pass in its "+where+"; taken out",
+		"route", logline.Route(c.r), "cast_session", c.session)
+	metrics.CastPassCleaned.WithLabelValues(castRouteOf(c.r), where).Inc()
 }
 
 // refuse answers 502 errPlayback, without the headers of upstream's answer.
@@ -913,20 +1021,23 @@ func castRoutes(r chi.Router, st *store.Store, kc, streamKC *katalog.Client, sig
 		r.Use(castAuth(st))
 		// What of an answer goes to the TV as it comes is the route's to
 		// say (castKind), not upstream's: textUp, always cleaned; bytesUp,
-		// media bytes by castPassedOn; bitmapUp and fontUp, files of their
-		// own types.
+		// media bytes by castPassedOn, unread; bitmapUp and fontUp, files
+		// of their own types, unread; pictureUp, a picture by
+		// castPassedOn, watched.
 		textUp := castUpstream(signer, castText, nil)
 		bytesUp := castUpstream(signer, castMedia, castPassedOn)
 		bitmapUp := castUpstream(signer, castFile, castBitmapSubtitle)
 		fontUp := castUpstream(signer, castFile, castFontType)
+		pictureUp := castUpstream(signer, castPicture, castPassedOn)
 		item := func(h http.HandlerFunc) http.Handler { return chi.Chain(castTitle, title, textUp).Handler(h) }
 		itemBytes := func(h http.HandlerFunc) http.Handler { return chi.Chain(castTitle, title, bytesUp).Handler(h) }
+		itemPicture := func(h http.HandlerFunc) http.Handler { return chi.Chain(castTitle, title, pictureUp).Handler(h) }
 		// The path parameters that go upstream take only the shapes
 		// chino-stream serves (castQuality, digits), so that nothing with a
 		// dot, a slash or a percent sign goes to it.
 		q := "{quality:" + castQuality + "}"
-		r.Method(http.MethodGet, "/cast/items/{id}/poster", itemBytes(proxyArtwork(kc, "poster")))
-		r.Method(http.MethodGet, "/cast/items/{id}/backdrop", itemBytes(proxyArtwork(kc, "backdrop")))
+		r.Method(http.MethodGet, "/cast/items/{id}/poster", itemPicture(proxyArtwork(kc, "poster")))
+		r.Method(http.MethodGet, "/cast/items/{id}/backdrop", itemPicture(proxyArtwork(kc, "backdrop")))
 		r.Method(http.MethodGet, "/cast/items/{id}/play", itemBytes(proxyPlay(streamKC)))
 		r.Method(http.MethodGet, "/cast/items/{id}/play/info", item(proxyPlayInfo(streamKC)))
 		r.Method(http.MethodGet, "/cast/items/{id}/play/master.m3u8", item(proxyHLS(streamKC, "master.m3u8")))

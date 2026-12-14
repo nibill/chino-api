@@ -246,8 +246,11 @@ paths:
         this title alone (14.C5). What the session is served of the title
         (its detail, subtitles and segments) is asked now, with the
         person's bearer, and kept with the pass. 10 passes a minute for an
-        account, counted before the catalog is asked. The server keeps the
-        pass's SHA-256 alone; the pass goes in no address.
+        account, counted before the catalog is asked. The title is named by
+        the catalog's id, a lower-case UUID, as chino-stream compares it with
+        its paths; any other id is 400 cast_item_invalid, before the catalog
+        is asked or anything is signed. The server keeps the pass's SHA-256
+        alone; the pass goes in no address.
       security: [{ bearerAuth: [] }]
       parameters:
         - $ref: "#/components/parameters/ItemID"
@@ -265,6 +268,13 @@ paths:
                   cast_pass: { type: string, pattern: "^cpass_[A-Za-z0-9_-]{43}$" }
                   item_id: { type: string }
                   expires_at: { type: string, format: date-time }
+        "400":
+          description: cast_item_invalid, the id is not of the catalog's shape (a lower-case UUID)
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CastCode" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403":
           description: cast_pass_account, the account's rights can't be carried by a pass
@@ -280,6 +290,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CastCode" }
+        "502":
+          description: catalog_unavailable, the catalog answered for an id spelt otherwise, or failed
         "503":
           description: cast_unavailable, a server without a database; or account busy
   /v1/me/cast-sessions:
@@ -407,9 +419,14 @@ paths:
         cap does not allow (any more) is 404. A path parameter that goes
         upstream takes only the shapes chino-stream serves (a rung high,
         medium, low, copy, video, audiocopyN or surroundN; a stream index of
-        digits), 404 otherwise. Every answer under /v1/cast is
-        Cache-Control private (no-store where it carries a credential) and
-        X-Content-Type-Options nosniff.
+        digits), 404 otherwise. Upstream, chino-stream gets the session's
+        pass, held to its title, in Authorization Stream and katalog-manager
+        (/poster, /backdrop) in ?stream=, nothing of the TV's with it; a text
+        answer and every header are cleaned of it, a picture is watched for
+        it, media and file bytes go as they come, unread, and one of those
+        that comes with a Content-Encoding is 502. Upstream's 401 is 502.
+        Every answer under /v1/cast is Cache-Control private (no-store where
+        it carries a credential) and X-Content-Type-Options nosniff.
       security: [{ castSession: [] }]
       parameters:
         - $ref: "#/components/parameters/ItemID"
@@ -450,7 +467,7 @@ paths:
         "404":
           description: A title the sender's rating cap does not allow
         "502":
-          description: Upstream's answer could not be cleaned whole (a part, compressed, too long), or upstream failed
+          description: Upstream's answer could not be cleaned whole (a part, compressed, too long), upstream refused chino-api's pass, or upstream failed
   /v1/me/settings:
     get:
       summary: The settings the signed-in person's account keeps
@@ -2871,7 +2888,7 @@ components:
           type: string
           enum: [cast_pass_missing, cast_pass_unknown, cast_pass_used, cast_pass_expired, title_not_allowed,
             cast_pass_limit, cast_pass_account, cast_unavailable, cast_session_missing, cast_session_invalid,
-            cast_other_title, catalog_unavailable, account_deleted]
+            cast_other_title, catalog_unavailable, account_deleted, cast_item_invalid]
         detail: { type: string }
     AccountDeleted:
       type: object

@@ -893,11 +893,29 @@ var (
 	proxyArtwork = proxyUpstream{"katalog-manager", "artwork unavailable"}
 )
 
+// streamPassKey is the context key of the stream pass a request goes
+// upstream with (WithStreamPass).
+type streamPassKey struct{}
+
+// WithStreamPass is ctx for a request ProxyStream sends upstream with the
+// stream pass pass as its credential, in "Authorization: Stream <pass>" (the
+// header chino-stream takes a pass in), in place of any bearer: a cast
+// session's media request, which has no bearer of its own.
+func WithStreamPass(ctx context.Context, pass string) context.Context {
+	return context.WithValue(ctx, streamPassKey{}, pass)
+}
+
+// streamScheme is the scheme of the Authorization header a stream pass
+// travels in.
+const streamScheme = "Stream "
+
 // ProxyStream forwards the named upstream path to the appropriate
-// service, copying Range + If-None-Match + Authorization + query string
-// and streaming a response below 400: its status and body, and of its
-// headers proxyHeaders. Routing is by path prefix because
-// chino-api stitches three upstreams behind one client today:
+// service, copying Range + If-None-Match + query string, with the bearer
+// as "Authorization: Bearer" or, for a request of WithStreamPass, its pass
+// as "Authorization: Stream" (and no bearer), and streaming a response
+// below 400: its status and body, and of its headers proxyHeaders.
+// Routing is by path prefix because chino-api stitches three upstreams
+// behind one client today:
 //
 //	/api/play/...    → StreamBaseURL  (chino-stream)
 //	/api/artwork/... → ArtworkBaseURL (katalog-manager-api)
@@ -941,7 +959,9 @@ func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, upstreamPat
 		http.Error(w, "bad upstream url", http.StatusInternalServerError)
 		return
 	}
-	if bearer != "" {
+	if pass, _ := r.Context().Value(streamPassKey{}).(string); pass != "" {
+		req.Header.Set("Authorization", streamScheme+pass)
+	} else if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	// Range for byte ranges; If-None-Match so a client revalidating what it

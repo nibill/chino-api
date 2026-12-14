@@ -91,3 +91,27 @@ func TestProxyStreamPassesAMissingPortraitOn(t *testing.T) {
 		t.Fatalf("no portrait: %d, want 404", w.Code)
 	}
 }
+
+// A request of WithStreamPass goes upstream with its pass in
+// "Authorization: Stream" and nothing else in that header, a bearer given
+// beside it or not; one without goes with the bearer, as before.
+func TestProxyStreamSendsAStreamPassInItsHeader(t *testing.T) {
+	art, requests := artworkUpstream(t)
+	kc := New("http://katalog-api.invalid")
+	kc.ArtworkBaseURL = art.URL
+	for i, c := range []struct{ pass, bearer, want string }{
+		{"p.s", "tok", "Stream p.s"},
+		{"p.s", "", "Stream p.s"},
+		{"", "tok", "Bearer tok"},
+		{"", "", ""},
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/people/p1/profile", nil)
+		if c.pass != "" {
+			r = r.WithContext(WithStreamPass(r.Context(), c.pass))
+		}
+		kc.ProxyStream(httptest.NewRecorder(), r, "/api/artwork/person/p1/profile", c.bearer)
+		if got := requests()[i].Header.Values("Authorization"); len(got) > 1 || c.want == "" && len(got) != 0 || c.want != "" && (len(got) != 1 || got[0] != c.want) {
+			t.Errorf("pass %q, bearer %q: upstream got Authorization %q, want %q", c.pass, c.bearer, got, c.want)
+		}
+	}
+}

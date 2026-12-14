@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -26,9 +28,9 @@ import (
 	"github.com/zaentrum/chino-api/internal/store"
 )
 
-// castCatalog is a katalog-api for the cast tests: the films film (rated
-// 12), other (6) and adult (16), and the episodes e1 and e2 of one file (e1
-// holds it, 12), each with a subtitle sub-<id> that has a styled original, a
+// castCatalog is a katalog-api for the cast tests: the films castFilm
+// (rated 12), castOther (6) and castAdult (16), and the episodes castE1 and
+// castE2 of one file (castE1 holds it, 12), each with a subtitle sub-<id> that has a styled original, a
 // bitmap subtitle pgs-<id>, a font font-<id> and an extra; it holds a capped viewer to the cap chino-api
 // passes and answers a title's routes only with a bearer, as katalog-api
 // does, and counts what it is asked.
@@ -41,9 +43,19 @@ type castCatalog struct {
 
 const castExtra = "0b6b2d0e-0000-4000-8000-000000000001"
 
+// The titles of the cast tests, by the catalog's ids: lower-case UUIDs.
+const (
+	castFilm  = "0f000000-0000-4000-8000-000000000001"
+	castOther = "0f000000-0000-4000-8000-000000000002"
+	castAdult = "0f000000-0000-4000-8000-000000000003"
+	castE1    = "0e000000-0000-4000-8000-000000000001"
+	castE2    = "0e000000-0000-4000-8000-000000000002"
+	castNone  = "0f000000-0000-4000-8000-0000000000ff" // none of the catalog's
+)
+
 func newCastCatalog(t *testing.T) *castCatalog {
 	t.Helper()
-	c := &castCatalog{ages: map[string]int{"film": 12, "other": 6, "adult": 16, "e1": 12, "e2": 12}}
+	c := &castCatalog{ages: map[string]int{castFilm: 12, castOther: 6, castAdult: 16, castE1: 12, castE2: 12}}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c.mu.Lock()
 		c.asked++
@@ -96,10 +108,10 @@ func newCastCatalog(t *testing.T) *castCatalog {
 				"extras": []any{map[string]any{"id": castExtra, "kind": "trailer", "title": "Trailer"}},
 			}
 			switch id {
-			case "e1":
-				item["type"], item["covers"], item["episode_number"], item["episodeEnd"], item["parent_id"] = "episode", []string{"e2"}, 1, 2, "show"
-			case "e2":
-				item["type"], item["coveredBy"], item["episode_number"], item["parent_id"] = "episode", "e1", 2, "show"
+			case castE1:
+				item["type"], item["covers"], item["episode_number"], item["episodeEnd"], item["parent_id"] = "episode", []string{castE2}, 1, 2, "show"
+			case castE2:
+				item["type"], item["coveredBy"], item["episode_number"], item["parent_id"] = "episode", castE1, 2, "show"
 			}
 			_ = json.NewEncoder(w).Encode(item)
 		case len(parts) == 3 && parts[0] == "items" && parts[2] == "segments":
@@ -126,16 +138,26 @@ func (c *castCatalog) questions() int {
 	return c.asked
 }
 
-// upstreamReq is a request chino-stream or katalog-manager got.
+// upstreamReq is a request chino-stream or katalog-manager got: its path,
+// its query as it came, the query's stream and token, its Authorization, the
+// pass it was let through with (from the header, or from ?stream=) and the
+// body it was answered.
 type upstreamReq struct {
-	path, query, stream, token, authorization string
+	path, query, stream, token, authorization, pass, body string
 }
 
-// castUpstream is a chino-stream and katalog-manager in one, which records
-// what it gets and answers as chino-stream does: a playlist with the
-// request's query copied into each of its addresses, /info and the WebVTT
-// quoting it too, segments, pictures and fonts as bytes; a trickplay cue
-// file as a failure that quotes the query.
+// castUpstreamFake is a chino-stream and katalog-manager in one, which
+// records what it gets and answers as they do. As chino-stream (since
+// e36d558b): a pass in "Authorization: Stream" is the request's credential,
+// 401 where it does not verify, and the handlers get the request without it
+// and without the query's stream and token (streamWithoutCredentials), so
+// that no answer holds it; a pass in ?stream= is taken as before, and copied
+// into the answers; a pass's item mark holds it to its title, 403 for any
+// other; a bearer is taken. As katalog-manager: a picture is served for a
+// pass in ?stream= alone. Its answers: a playlist with the request's query
+// copied into each of its addresses, /info and the WebVTT quoting it too,
+// segments, pictures and fonts as bytes; a trickplay cue file as a failure
+// that quotes the query.
 type castUpstreamFake struct {
 	*httptest.Server
 	mu  sync.Mutex
@@ -144,29 +166,70 @@ type castUpstreamFake struct {
 
 const castSegment = "\x00\x00\x00\x18ftypiso6 segment bytes"
 
+// teeWriter is an answer and a copy of its body.
+type teeWriter struct {
+	http.ResponseWriter
+	body bytes.Buffer
+}
+
+func (t *teeWriter) Write(b []byte) (int, error) {
+	t.body.Write(b)
+	return t.ResponseWriter.Write(b)
+}
+
 func newCastUpstream(t *testing.T) *castUpstreamFake {
 	t.Helper()
 	u := &castUpstreamFake{}
-	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	u.Server = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, in *http.Request) {
+		got := upstreamReq{path: in.URL.Path, query: in.URL.RawQuery, stream: in.URL.Query().Get("stream"),
+			token: in.URL.Query().Get("token"), authorization: in.Header.Get("Authorization")}
+		w := &teeWriter{ResponseWriter: rw}
+		defer func() {
+			got.body = w.body.String()
+			u.mu.Lock()
+			u.got = append(u.got, got)
+			u.mu.Unlock()
+		}()
+		r, p := in, streamPass{}
+		var err error
+		switch hp, inHeader := streamHeaderPass(in); {
+		case strings.HasPrefix(in.URL.Path, "/api/artwork/"):
+			got.pass = got.stream
+			_, err = streamVerify(streamKey(), got.stream)
+		case inHeader:
+			got.pass = hp
+			p, err = streamVerifyPass(streamKey(), hp)
+			r = streamWithoutCredentials(in)
+		case got.stream != "":
+			got.pass = got.stream
+			p, err = streamVerifyPass(streamKey(), got.stream)
+		case !strings.HasPrefix(in.Header.Get("Authorization"), "Bearer "):
+			err = errors.New("missing bearer")
+		}
+		if err != nil {
+			http.Error(w, "invalid stream pass", http.StatusUnauthorized)
+			return
+		}
+		if !p.mayServe(streamTitleOf(in.URL.Path)) {
+			http.Error(w, "the pass is for another title", http.StatusForbidden)
+			return
+		}
 		q := r.URL.RawQuery
-		u.mu.Lock()
-		u.got = append(u.got, upstreamReq{r.URL.Path, q, r.URL.Query().Get("stream"), r.URL.Query().Get("token"), r.Header.Get("Authorization")})
-		u.mu.Unlock()
-		p := r.URL.Path
+		path := r.URL.Path
 		switch {
-		case strings.HasSuffix(p, "/trickplay/thumbnails.vtt"):
+		case strings.HasSuffix(path, "/trickplay/thumbnails.vtt"):
 			http.Error(w, "no cue file for ?"+q, http.StatusInternalServerError)
-		case strings.HasSuffix(p, ".m3u8"):
+		case strings.HasSuffix(path, ".m3u8"):
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("ETag", `"pl1"`)
 			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"a0/playlist.m3u8?"+q+"\"\n"+
 				"#EXT-X-STREAM-INF:BANDWIDTH=1\nv0/playlist.m3u8?"+q+"\n")
-		case strings.HasSuffix(p, "/info"):
+		case strings.HasSuffix(path, "/info"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"durationMs": 0, "master": "master.m3u8?" + q})
-		case strings.HasSuffix(p, ".vtt") || strings.HasSuffix(p, ".ass"):
+		case strings.HasSuffix(path, ".vtt") || strings.HasSuffix(path, ".ass"):
 			w.Header().Set("Content-Type", "text/vtt")
 			_, _ = io.WriteString(w, "WEBVTT\n\nNOTE asked as ?"+q+"\n")
-		case strings.HasPrefix(p, "/api/artwork/"):
+		case strings.HasPrefix(path, "/api/artwork/"):
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Header().Set("Cache-Control", "public, max-age=86400")
 			_, _ = io.WriteString(w, "jpeg bytes")
@@ -358,14 +421,14 @@ func TestACastPassIsTradedOnce(t *testing.T) {
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
 
-	w := send(h, "POST", "/api/v1/me/items/film/cast-pass", sender, "")
+	w := send(h, "POST", "/api/v1/me/items/"+castFilm+"/cast-pass", sender, "")
 	if w.Code != http.StatusCreated || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("the cast pass: %d %q %q", w.Code, w.Header().Get("Cache-Control"), w.Body)
 	}
 	got := answerOf(t, w)
 	pass, _ := got["cast_pass"].(string)
 	exp, err := time.Parse(time.RFC3339, got["expires_at"].(string))
-	if !castPassValue.MatchString(pass) || got["item_id"] != "film" || err != nil ||
+	if !castPassValue.MatchString(pass) || got["item_id"] != castFilm || err != nil ||
 		exp.Before(time.Now().Add(50*time.Second)) || exp.After(time.Now().Add(70*time.Second)) {
 		t.Errorf("the cast pass's answer %v", got)
 	}
@@ -378,11 +441,11 @@ func TestACastPassIsTradedOnce(t *testing.T) {
 	got = answerOf(t, w)
 	session, _ := got["cast_session"].(string)
 	exp, err = time.Parse(time.RFC3339, got["expires_at"].(string))
-	if !castSessionValue.MatchString(session) || got["item_id"] != "film" || err != nil ||
+	if !castSessionValue.MatchString(session) || got["item_id"] != castFilm || err != nil ||
 		exp.Before(time.Now().Add(6*time.Hour-time.Minute)) || exp.After(time.Now().Add(6*time.Hour+time.Minute)) {
 		t.Errorf("the trade's answer %v", got)
 	}
-	if w := do(h, "GET", "/api/v1/cast/session", castHeader(session)); w.Code != http.StatusOK || answerOf(t, w)["item_id"] != "film" {
+	if w := do(h, "GET", "/api/v1/cast/session", castHeader(session)); w.Code != http.StatusOK || answerOf(t, w)["item_id"] != castFilm {
 		t.Errorf("the session: %d %q", w.Code, w.Body)
 	}
 
@@ -412,11 +475,11 @@ func TestACastPassIsRefusedAfterAMinute(t *testing.T) {
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
 
-	late := mintCastPass(t, h, sender, "film")
+	late := mintCastPass(t, h, sender, castFilm)
 	cw.exec(t, `UPDATE cast_passes SET created_at = created_at - interval '61 seconds'`)
 	refusedWith(t, "a pass of 61 seconds", tradeCastPass(h, late), http.StatusGone, "cast_pass_expired")
 
-	inTime := mintCastPass(t, h, sender, "film")
+	inTime := mintCastPass(t, h, sender, castFilm)
 	cw.exec(t, `UPDATE cast_passes SET created_at = created_at - interval '55 seconds' WHERE created_at > now() - interval '30 seconds'`)
 	if w := tradeCastPass(h, inTime); w.Code != http.StatusCreated {
 		t.Errorf("a pass of 55 seconds: %d %q", w.Code, w.Body)
@@ -433,7 +496,7 @@ func TestACastPassAboveTheSendersCapIsRefused(t *testing.T) {
 	h := cw.router(t)
 	capped := bearerWith(t, cw.is, "kid-1", 12)
 
-	for _, id := range []string{"adult", "no-such-title"} {
+	for _, id := range []string{castAdult, castNone} {
 		if w := send(h, "POST", "/api/v1/me/items/"+id+"/cast-pass", capped, ""); w.Code != http.StatusNotFound || w.Body.String() != "not found\n" {
 			t.Errorf("a cast pass for %s: %d %q, want 404 not found", id, w.Code, w.Body)
 		}
@@ -442,10 +505,10 @@ func TestACastPassAboveTheSendersCapIsRefused(t *testing.T) {
 		t.Errorf("%d passes made for titles the sender may not play", n)
 	}
 
-	pass := mintCastPass(t, h, capped, "film")
-	cw.kat.rate("film", 16)
+	pass := mintCastPass(t, h, capped, castFilm)
+	cw.kat.rate(castFilm, 16)
 	refusedWith(t, "the trade of a title rated above the cap since", tradeCastPass(cw.router(t), pass), http.StatusForbidden, "title_not_allowed")
-	cw.kat.rate("film", 12)
+	cw.kat.rate(castFilm, 12)
 	if w := tradeCastPass(cw.router(t), pass); w.Code != http.StatusCreated {
 		t.Errorf("the pass once the title is allowed again: %d %q", w.Code, w.Body)
 	}
@@ -456,13 +519,13 @@ func TestACastPassAboveTheSendersCapIsRefused(t *testing.T) {
 // not, and nothing goes upstream.
 func TestACastSessionIsHeldToTheSendersCap(t *testing.T) {
 	cw := newCastWorld(t)
-	session := castOf(t, cw.router(t), bearerWith(t, cw.is, "kid-1", 12), "film")
-	cw.kat.rate("film", 16)
+	session := castOf(t, cw.router(t), bearerWith(t, cw.is, "kid-1", 12), castFilm)
+	cw.kat.rate(castFilm, 16)
 	h := cw.router(t)
 	cw.up.take()
 	routes := castRoutesOfATitle(t, h)
 	for _, rt := range routes {
-		path := castPathOf(rt[1], "film")
+		path := castPathOf(rt[1], castFilm)
 		if w := do(h, rt[0], path, castHeader(session)); w.Code != http.StatusNotFound || w.Body.String() != "not found\n" {
 			t.Errorf("%s %s above the cap: %d %q, want 404 not found", rt[0], path, w.Code, w.Body)
 		}
@@ -478,19 +541,19 @@ func TestACastSessionIsHeldToTheSendersCap(t *testing.T) {
 func TestACastSessionIsForItsTitleAlone(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	routes := castRoutesOfATitle(t, h)
 	if len(routes) < 30 {
 		t.Fatalf("%d cast routes of a title, want every one of them (30 and more)", len(routes))
 	}
 	for _, rt := range routes {
 		cw.up.take()
-		path := castPathOf(rt[1], "other")
+		path := castPathOf(rt[1], castOther)
 		refusedWith(t, rt[0]+" "+path, do(h, rt[0], path, castHeader(session)), http.StatusForbidden, "cast_other_title")
 		if got := cw.up.take(); len(got) != 0 {
 			t.Errorf("%s %s: went upstream: %v", rt[0], path, got)
 		}
-		path = castPathOf(rt[1], "film")
+		path = castPathOf(rt[1], castFilm)
 		if w := do(h, rt[0], path, castHeader(session)); w.Code == http.StatusForbidden || w.Code == http.StatusUnauthorized || w.Code == http.StatusNotFound {
 			t.Errorf("%s %s: %d %q, want it served", rt[0], path, w.Code, w.Body)
 		}
@@ -500,8 +563,8 @@ func TestACastSessionIsForItsTitleAlone(t *testing.T) {
 	}
 	// An episode of the title's file is another title: its position is
 	// written with the title's, never by itself.
-	e1 := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "e1")
-	refusedWith(t, "the other episode of the file", send(h, "POST", "/api/v1/cast/items/e2/progress", castHeader(e1), `{"position_sec":60}`),
+	e1 := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castE1)
+	refusedWith(t, "the other episode of the file", send(h, "POST", "/api/v1/cast/items/"+castE2+"/progress", castHeader(e1), `{"position_sec":60}`),
 		http.StatusForbidden, "cast_other_title")
 }
 
@@ -511,26 +574,26 @@ func TestACastSessionIsForItsTitleAlone(t *testing.T) {
 func TestACastSessionOpensNothingElseOfTheSenders(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	cw.up.take()
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(session)); w.Code != http.StatusOK {
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(session)); w.Code != http.StatusOK {
 		t.Fatalf("the master: %d %q", w.Code, w.Body)
 	}
-	upstream := cw.up.take()[0].stream
+	upstream := cw.up.take()[0].pass
 
 	routes := [][2]string{
 		{"GET", "/api/v1/me"}, {"GET", "/api/v1/me/continue-watching"}, {"GET", "/api/v1/me/watchlists"},
 		{"GET", "/api/v1/me/watched"}, {"GET", "/api/v1/me/settings"}, {"GET", "/api/v1/me/likes"},
-		{"GET", "/api/v1/items"}, {"GET", "/api/v1/search?q=a"}, {"GET", "/api/v1/items/film"},
-		{"GET", "/api/v1/items/film/progress"}, {"POST", "/api/v1/items/film/progress"},
-		{"POST", "/api/v1/me/items/film/watched"}, {"GET", "/api/v1/items/film/subtitles"},
+		{"GET", "/api/v1/items"}, {"GET", "/api/v1/search?q=a"}, {"GET", "/api/v1/items/" + castFilm},
+		{"GET", "/api/v1/items/" + castFilm + "/progress"}, {"POST", "/api/v1/items/" + castFilm + "/progress"},
+		{"POST", "/api/v1/me/items/" + castFilm + "/watched"}, {"GET", "/api/v1/items/" + castFilm + "/subtitles"},
 		{"GET", "/api/v1/series/show/episodes"}, {"GET", "/api/v1/series/show/next-episode"},
-		{"POST", "/api/v1/me/stream-token"}, {"POST", "/api/v1/me/items/film/cast-pass"},
-		{"GET", "/api/v1/items/film/play/master.m3u8"}, {"GET", "/api/v1/items/film/poster"},
-		{"GET", "/api/v1/items/other/play/master.m3u8"}, {"GET", "/api/v1/play/subs/sub-film.vtt"},
-		{"GET", "/api/v1/items/film/extras/" + castExtra + "/play/master.m3u8"}, {"GET", "/api/v1/play/zap-feed"},
+		{"POST", "/api/v1/me/stream-token"}, {"POST", "/api/v1/me/items/" + castFilm + "/cast-pass"},
+		{"GET", "/api/v1/items/" + castFilm + "/play/master.m3u8"}, {"GET", "/api/v1/items/" + castFilm + "/poster"},
+		{"GET", "/api/v1/items/" + castOther + "/play/master.m3u8"}, {"GET", "/api/v1/play/subs/sub-" + castFilm + ".vtt"},
+		{"GET", "/api/v1/items/" + castFilm + "/extras/" + castExtra + "/play/master.m3u8"}, {"GET", "/api/v1/play/zap-feed"},
 		{"GET", "/api/v1/play/packaged-ids"}, {"POST", "/api/v1/play/events"}, {"GET", "/api/v1/events"},
-		{"GET", "/api/v1/cast/items/film/extras/" + castExtra + "/play/master.m3u8"},
+		{"GET", "/api/v1/cast/items/" + castFilm + "/extras/" + castExtra + "/play/master.m3u8"},
 		{"GET", "/api/v1/cast/series/show/episodes"}, {"GET", "/api/v1/cast/me"},
 	}
 	for _, rt := range routes {
@@ -569,33 +632,33 @@ func TestACastSessionWritesTheSendersPosition(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender, other := bearerWith(t, cw.is, "sender-1", nil), bearerWith(t, cw.is, "other-1", nil)
-	session := castOf(t, h, sender, "e1")
+	session := castOf(t, h, sender, castE1)
 	// The TV's requests reach another pod of chino-api, which has asked the
 	// catalog nothing of the file.
 	tv := cw.router(t)
 
-	if w := send(tv, "POST", "/api/v1/cast/items/e1/progress", castHeader(session), `{"position_sec":600,"duration_sec":3000}`); w.Code != http.StatusNoContent {
+	if w := send(tv, "POST", "/api/v1/cast/items/"+castE1+"/progress", castHeader(session), `{"position_sec":600,"duration_sec":3000}`); w.Code != http.StatusNoContent {
 		t.Fatalf("the TV's position: %d %q", w.Code, w.Body)
 	}
-	if got := positions(t, h, sender, "e1", "e2"); got != "e1=600 e2=600" {
-		t.Errorf("the sender's positions %s, want e1=600 e2=600", got)
+	if got := positions(t, h, sender, castE1, castE2); got != castE1+"=600 "+castE2+"=600" {
+		t.Errorf("the sender's positions %s, want both at 600", got)
 	}
-	if w := do(tv, "GET", "/api/v1/cast/items/e1/progress", castHeader(session)); w.Code != http.StatusOK || answerOf(t, w)["position_sec"] != 600.0 {
+	if w := do(tv, "GET", "/api/v1/cast/items/"+castE1+"/progress", castHeader(session)); w.Code != http.StatusOK || answerOf(t, w)["position_sec"] != 600.0 {
 		t.Errorf("the TV's resume point: %d %q", w.Code, w.Body)
 	}
-	if w := send(tv, "POST", "/api/v1/cast/items/e1/progress", castHeader(session), `{"position_sec":2950,"duration_sec":3000}`); w.Code != http.StatusNoContent {
+	if w := send(tv, "POST", "/api/v1/cast/items/"+castE1+"/progress", castHeader(session), `{"position_sec":2950,"duration_sec":3000}`); w.Code != http.StatusNoContent {
 		t.Fatalf("the TV's finished position: %d %q", w.Code, w.Body)
 	}
-	if got := watchedOf(t, cw.st, "sender-1", "e1", "e2"); got != "e1 e2" {
-		t.Errorf("watched %q, want e1 e2", got)
+	if got := watchedOf(t, cw.st, "sender-1", castE1, castE2); got != castE1+" "+castE2 {
+		t.Errorf("watched %q, want both episodes", got)
 	}
-	if w := do(h, "GET", "/api/v1/items/e2/progress", sender); answerOf(t, w)["finished"] != true {
+	if w := do(h, "GET", "/api/v1/items/"+castE2+"/progress", sender); answerOf(t, w)["finished"] != true {
 		t.Errorf("the sender's resume point of the finished file: %q", w.Body)
 	}
-	if got := positions(t, h, other, "e1", "e2"); got != "e1=0 e2=0" {
+	if got := positions(t, h, other, castE1, castE2); got != castE1+"=0 "+castE2+"=0" {
 		t.Errorf("another account's positions %s", got)
 	}
-	if got := watchedOf(t, cw.st, "other-1", "e1", "e2"); got != "" {
+	if got := watchedOf(t, cw.st, "other-1", castE1, castE2); got != "" {
 		t.Errorf("another account watched %q", got)
 	}
 }
@@ -607,28 +670,28 @@ func TestACastSessionWritesTheSendersPosition(t *testing.T) {
 func TestACastSessionServesItsTitlesAnswers(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
 	asked := cw.kat.questions()
 
-	w := do(h, "GET", "/api/v1/cast/items/film", castHeader(session))
+	w := do(h, "GET", "/api/v1/cast/items/"+castFilm, castHeader(session))
 	detail := answerOf(t, w)
-	if w.Code != http.StatusOK || detail["id"] != "film" || detail["poster_url"] != "/api/v1/cast/items/film/poster" ||
-		detail["backdrop_url"] != "/api/v1/cast/items/film/backdrop" || detail["extras"] != nil {
+	if w.Code != http.StatusOK || detail["id"] != castFilm || detail["poster_url"] != "/api/v1/cast/items/"+castFilm+"/poster" ||
+		detail["backdrop_url"] != "/api/v1/cast/items/"+castFilm+"/backdrop" || detail["extras"] != nil {
 		t.Errorf("the detail: %d %q", w.Code, w.Body)
 	}
-	w = do(h, "GET", "/api/v1/cast/items/film/subtitles", castHeader(session))
-	for _, want := range []string{`"url":"/api/v1/cast/play/subs/sub-film.vtt"`, `"url":"/api/v1/cast/play/subs/sub-film.ass"`,
-		`"url":"/api/v1/cast/play/fonts/font-film.ttf"`} {
+	w = do(h, "GET", "/api/v1/cast/items/"+castFilm+"/subtitles", castHeader(session))
+	for _, want := range []string{`"url":"/api/v1/cast/play/subs/sub-` + castFilm + `.vtt"`, `"url":"/api/v1/cast/play/subs/sub-` + castFilm + `.ass"`,
+		`"url":"/api/v1/cast/play/fonts/font-` + castFilm + `.ttf"`} {
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
 			t.Errorf("the subtitles lack %s: %d %q", want, w.Code, w.Body)
 		}
 	}
-	w = do(h, "GET", "/api/v1/cast/items/film/segments", castHeader(session))
-	if seg := answerOf(t, w); w.Code != http.StatusOK || seg["item_id"] != "film" || seg["count"] != 1.0 {
+	w = do(h, "GET", "/api/v1/cast/items/"+castFilm+"/segments", castHeader(session))
+	if seg := answerOf(t, w); w.Code != http.StatusOK || seg["item_id"] != castFilm || seg["count"] != 1.0 {
 		t.Errorf("the segments: %d %q", w.Code, w.Body)
 	}
-	for _, body := range []string{do(h, "GET", "/api/v1/cast/items/film", castHeader(session)).Body.String(),
-		do(h, "GET", "/api/v1/cast/items/film/subtitles", castHeader(session)).Body.String()} {
+	for _, body := range []string{do(h, "GET", "/api/v1/cast/items/"+castFilm, castHeader(session)).Body.String(),
+		do(h, "GET", "/api/v1/cast/items/"+castFilm+"/subtitles", castHeader(session)).Body.String()} {
 		if strings.Contains(body, `"/api/v1/items/`) || strings.Contains(body, `"/api/v1/play/`) {
 			t.Errorf("an address outside the session: %s", body)
 		}
@@ -636,7 +699,7 @@ func TestACastSessionServesItsTitlesAnswers(t *testing.T) {
 	if got := cw.kat.questions(); got != asked {
 		t.Errorf("the catalog was asked %d times during the session", got-asked)
 	}
-	for _, path := range []string{"/api/v1/cast/play/subs/sub-film.vtt", "/api/v1/cast/play/subs/sub-film.ass", "/api/v1/cast/play/fonts/font-film.ttf"} {
+	for _, path := range []string{"/api/v1/cast/play/subs/sub-" + castFilm + ".vtt", "/api/v1/cast/play/subs/sub-" + castFilm + ".ass", "/api/v1/cast/play/fonts/font-" + castFilm + ".ttf"} {
 		if w := do(h, "GET", path, castHeader(session)); w.Code != http.StatusOK {
 			t.Errorf("%s: %d %q", path, w.Code, w.Body)
 		}
@@ -646,58 +709,70 @@ func TestACastSessionServesItsTitlesAnswers(t *testing.T) {
 // A session's media requests go upstream with an upstream pass of the
 // session's, the same on each request of the session within one window and
 // another for another session, signed to run out at the end of the next
-// window, and with nothing of the TV's: no header, no ?stream= or ?token=
-// of its own. What comes back holds no trace of the pass: the addresses of a
-// playlist keep the rest of their query, a segment's bytes come through as
-// they are.
+// window: to chino-stream in "Authorization: Stream <pass>" and nothing in
+// the query, to katalog-manager (a picture) in ?stream= alone, and with
+// nothing of the TV's: no header, no ?stream= or ?token= of its own, by any
+// spelling of their names. What chino-stream answers holds no trace of the
+// pass, before any cleaning: the addresses of a playlist keep the rest of
+// their query, and the TV gets them as they came; a segment's bytes come
+// through as they are.
 func TestACastSessionsStreamsCarryNoCredentialOfTheTVs(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
-	session := castOf(t, h, sender, "film")
+	session := castOf(t, h, sender, castFilm)
 	now := pinCastClock(t, time.Now().Truncate(castWindow).Add(time.Minute))
 	expires := now.Truncate(castWindow).Add(2 * castWindow)
 	cw.up.take()
 
-	w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8?caps=hevc&stream=tv-own&token=tv-own", castHeader(session))
+	w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8?caps=hevc&stream=tv-own&token=tv-own&%73tream=tv-own&%74oken=tv-own", castHeader(session))
 	body := w.Body.String()
 	if w.Code != http.StatusOK || !strings.Contains(body, "\nv0/playlist.m3u8?caps=hevc\n") || !strings.Contains(body, `URI="a0/playlist.m3u8?caps=hevc"`) ||
-		strings.Contains(body, "stream") || strings.Contains(body, "token") {
+		strings.Contains(body, "stream") || strings.Contains(body, "token") || strings.Contains(body, "tv-own") {
 		t.Errorf("the master: %d %q", w.Code, body)
 	}
 	if cl := w.Header().Get("Content-Length"); cl != "" && cl != strconv.Itoa(len(body)) {
 		t.Errorf("Content-Length %s for %d bytes", cl, len(body))
 	}
 	got := cw.up.take()
-	if len(got) != 1 || got[0].path != "/api/play/film/master.m3u8" || got[0].authorization != "" || got[0].token != "" ||
-		got[0].stream == "" || got[0].stream == "tv-own" || strings.Contains(got[0].query, "caps=hevc") == false {
-		t.Fatalf("upstream got %+v", got)
+	if len(got) != 1 || got[0].path != "/api/play/"+castFilm+"/master.m3u8" || got[0].query != "caps=hevc" || got[0].pass == "" ||
+		got[0].authorization != "Stream "+got[0].pass || got[0].body != body {
+		t.Fatalf("upstream got %+v, want the session's pass in the header alone, and the TV the master as it came", got)
 	}
-	pass := got[0].stream
+	pass := got[0].pass
 	payload, _ := base64.RawURLEncoding.DecodeString(pass[:strings.IndexByte(pass, '.')])
 	if !strings.HasPrefix(string(payload), "sender-1;cast=") || !strings.HasSuffix(string(payload), "|"+strconv.FormatInt(expires.Unix(), 10)) {
 		t.Errorf("the upstream pass's user part %q, want the sender's, its session's, running out at %d, the end of the next window", payload, expires.Unix())
 	}
 
-	for path, cleaned := range map[string]bool{
-		"/api/v1/cast/items/film/play/v0/playlist.m3u8?caps=hevc": true,
-		"/api/v1/cast/items/film/play/info?caps=hevc":             true,
-		"/api/v1/cast/play/subs/sub-film.vtt":                     true,
-		"/api/v1/cast/items/film/play/subtitles/2.vtt":            true,
-		"/api/v1/cast/items/film/play/v0/seg-00001.m4s":           false,
-		"/api/v1/cast/items/film/play/high/3.m4s":                 false,
-		"/api/v1/cast/items/film/poster":                          false,
+	for path, picture := range map[string]bool{
+		"/api/v1/cast/items/" + castFilm + "/play/v0/playlist.m3u8?caps=hevc&stream=tv-own": false,
+		"/api/v1/cast/items/" + castFilm + "/play/info?caps=hevc&token=tv-own":              false,
+		"/api/v1/cast/play/subs/sub-" + castFilm + ".vtt?stream=tv-own":                     false,
+		"/api/v1/cast/items/" + castFilm + "/play/subtitles/2.vtt":                          false,
+		"/api/v1/cast/items/" + castFilm + "/play/v0/seg-00001.m4s?stream=tv-own":           false,
+		"/api/v1/cast/items/" + castFilm + "/play/high/3.m4s?%73tream=tv-own":               false,
+		"/api/v1/cast/items/" + castFilm + "/poster?stream=tv-own&token=tv-own":             true,
 	} {
-		w := do(h, "GET", path, castHeader(session))
-		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), pass) || strings.Contains(w.Body.String(), pass[strings.IndexByte(pass, '.')+1:]) {
+		header := castHeader(session)
+		w := do(h, "GET", path, header)
+		if w.Code != http.StatusOK || holdsPass(w.Body.String(), pass) || strings.Contains(w.Body.String(), "tv-own") {
 			t.Errorf("%s: %d %q", path, w.Code, w.Body)
 		}
-		if !cleaned && strings.HasSuffix(path, ".m4s") && w.Body.String() != castSegment {
+		if strings.HasSuffix(path, ".m4s") && w.Body.String() != castSegment {
 			t.Errorf("%s: the segment's bytes changed: %q", path, w.Body)
 		}
 		for _, g := range cw.up.take() {
-			if g.stream != pass || g.authorization != "" || g.token != "" {
-				t.Errorf("%s: upstream got %+v, want the session's pass alone", path, g)
+			q, _ := url.ParseQuery(g.query)
+			switch {
+			case q.Has("token") || strings.Contains(g.query, "tv-own"):
+				t.Errorf("%s: upstream got the TV's query %q", path, g.query)
+			case picture && (g.stream != pass || g.authorization != "" || len(q["stream"]) != 1):
+				t.Errorf("%s: katalog-manager got %+v, want the session's pass in ?stream= alone", path, g)
+			case !picture && (g.authorization != "Stream "+pass || q.Has("stream")):
+				t.Errorf("%s: chino-stream got %+v, want the session's pass in the header alone", path, g)
+			case !picture && holdsPass(g.body, pass):
+				t.Errorf("%s: chino-stream answered the pass: %q", path, g.body)
 			}
 		}
 	}
@@ -705,10 +780,10 @@ func TestACastSessionsStreamsCarryNoCredentialOfTheTVs(t *testing.T) {
 	if other := cw.up.take(); len(other) != 0 {
 		t.Fatalf("left over: %v", other)
 	}
-	second := castOf(t, h, sender, "film")
+	second := castOf(t, h, sender, castFilm)
 	cw.up.take()
-	do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(second))
-	if got := cw.up.take(); len(got) != 1 || got[0].stream == pass {
+	do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(second))
+	if got := cw.up.take(); len(got) != 1 || got[0].pass == pass || got[0].pass == "" {
 		t.Errorf("another session's upstream pass: %+v", got)
 	}
 }
@@ -719,13 +794,13 @@ func TestStoppingACastEndsItsSession(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
-	session := castOf(t, h, sender, "film")
-	still := castOf(t, h, sender, "film")
+	session := castOf(t, h, sender, castFilm)
+	still := castOf(t, h, sender, castFilm)
 	if w := do(h, "DELETE", "/api/v1/cast/session", castHeader(session)); w.Code != http.StatusNoContent {
 		t.Fatalf("stop: %d %q", w.Code, w.Body)
 	}
-	for _, rt := range [][2]string{{"GET", "/api/v1/cast/session"}, {"DELETE", "/api/v1/cast/session"}, {"GET", "/api/v1/cast/items/film"},
-		{"GET", "/api/v1/cast/items/film/progress"}, {"GET", "/api/v1/cast/items/film/play/master.m3u8"}, {"POST", "/api/v1/cast/play/events"}} {
+	for _, rt := range [][2]string{{"GET", "/api/v1/cast/session"}, {"DELETE", "/api/v1/cast/session"}, {"GET", "/api/v1/cast/items/" + castFilm},
+		{"GET", "/api/v1/cast/items/" + castFilm + "/progress"}, {"GET", "/api/v1/cast/items/" + castFilm + "/play/master.m3u8"}, {"POST", "/api/v1/cast/play/events"}} {
 		refusedWith(t, rt[0]+" "+rt[1]+" after the stop", do(h, rt[0], rt[1], castHeader(session)), http.StatusUnauthorized, "cast_session_invalid")
 	}
 	if w := do(h, "GET", "/api/v1/cast/session", castHeader(still)); w.Code != http.StatusOK {
@@ -738,8 +813,8 @@ func TestStoppingACastEndsItsSession(t *testing.T) {
 func TestACastSessionEndsAfterSixHours(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
-	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), "film")
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8", castHeader(session)); w.Code != http.StatusOK {
+	session := castOf(t, h, bearerWith(t, cw.is, "sender-1", nil), castFilm)
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8", castHeader(session)); w.Code != http.StatusOK {
 		t.Fatalf("within the 6 hours: %d %q", w.Code, w.Body)
 	}
 	cw.exec(t, `UPDATE cast_sessions SET created_at = created_at - interval '5 hours 59 minutes', expires_at = expires_at - interval '5 hours 59 minutes'`)
@@ -748,8 +823,8 @@ func TestACastSessionEndsAfterSixHours(t *testing.T) {
 	}
 	cw.exec(t, `UPDATE cast_sessions SET created_at = created_at - interval '61 seconds', expires_at = expires_at - interval '61 seconds'`)
 	cw.up.take()
-	for _, rt := range [][2]string{{"GET", "/api/v1/cast/session"}, {"GET", "/api/v1/cast/items/film"}, {"POST", "/api/v1/cast/items/film/progress"},
-		{"GET", "/api/v1/cast/items/film/play/master.m3u8"}, {"GET", "/api/v1/cast/items/film/poster"}} {
+	for _, rt := range [][2]string{{"GET", "/api/v1/cast/session"}, {"GET", "/api/v1/cast/items/" + castFilm}, {"POST", "/api/v1/cast/items/" + castFilm + "/progress"},
+		{"GET", "/api/v1/cast/items/" + castFilm + "/play/master.m3u8"}, {"GET", "/api/v1/cast/items/" + castFilm + "/poster"}} {
 		refusedWith(t, rt[0]+" "+rt[1]+" after 6 hours", do(h, rt[0], rt[1], castHeader(session)), http.StatusUnauthorized, "cast_session_invalid")
 	}
 	if got := cw.up.take(); len(got) != 0 {
@@ -766,7 +841,7 @@ func TestTwoTVsWithOnePassOneWins(t *testing.T) {
 	cw := newCastWorld(t)
 	pods := []http.Handler{cw.router(t), cw.router(t)}
 	for round := 0; round < 5; round++ {
-		pass := mintCastPass(t, pods[0], bearerWith(t, cw.is, "sender-"+strconv.Itoa(round), nil), "film")
+		pass := mintCastPass(t, pods[0], bearerWith(t, cw.is, "sender-"+strconv.Itoa(round), nil), castFilm)
 		const tvs = 12
 		codes := make([]int, tvs)
 		start := make(chan struct{})
@@ -807,16 +882,16 @@ func TestCastPassesAreLimitedPerAccount(t *testing.T) {
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
 	for range store.CastPassesPerMinute {
-		mintCastPass(t, h, sender, "film")
+		mintCastPass(t, h, sender, castFilm)
 	}
-	w := send(h, "POST", "/api/v1/me/items/film/cast-pass", sender, "")
+	w := send(h, "POST", "/api/v1/me/items/"+castFilm+"/cast-pass", sender, "")
 	refusedWith(t, "the 11th pass", w, http.StatusTooManyRequests, "cast_pass_limit")
 	if w.Header().Get("Retry-After") != "60" {
 		t.Errorf("Retry-After %q", w.Header().Get("Retry-After"))
 	}
-	mintCastPass(t, h, bearerWith(t, cw.is, "other-1", nil), "film")
+	mintCastPass(t, h, bearerWith(t, cw.is, "other-1", nil), castFilm)
 	cw.exec(t, `UPDATE cast_passes SET created_at = created_at - interval '61 seconds' WHERE user_id = 'sender-1'`)
-	mintCastPass(t, h, sender, "film")
+	mintCastPass(t, h, sender, castFilm)
 }
 
 // An account whose deletion has begun casts nothing: its sessions and passes
@@ -825,8 +900,8 @@ func TestADeletedAccountsCastsEnd(t *testing.T) {
 	cw := newCastWorld(t)
 	h := cw.router(t)
 	sender := bearerWith(t, cw.is, "sender-1", nil)
-	session := castOf(t, h, sender, "film")
-	pass := mintCastPass(t, h, sender, "film")
+	session := castOf(t, h, sender, castFilm)
+	pass := mintCastPass(t, h, sender, castFilm)
 	d, err := cw.st.DeleteUserData(context.Background(), "sender-1")
 	if err != nil {
 		t.Fatal(err)
@@ -836,7 +911,7 @@ func TestADeletedAccountsCastsEnd(t *testing.T) {
 	}
 	refusedWith(t, "the session after the deletion", do(h, "GET", "/api/v1/cast/session", castHeader(session)), http.StatusUnauthorized, "cast_session_invalid")
 	refusedWith(t, "the pass after the deletion", tradeCastPass(h, pass), http.StatusUnauthorized, "cast_pass_unknown")
-	refusedWith(t, "a new pass", send(h, "POST", "/api/v1/me/items/film/cast-pass", sender, ""), http.StatusUnauthorized, "account_deleted")
+	refusedWith(t, "a new pass", send(h, "POST", "/api/v1/me/items/"+castFilm+"/cast-pass", sender, ""), http.StatusUnauthorized, "account_deleted")
 	if n := cw.count(t, `SELECT (SELECT count(*) FROM cast_passes) + (SELECT count(*) FROM cast_sessions)`); n != 0 {
 		t.Errorf("%d cast rows left of the deleted account", n)
 	}
@@ -864,25 +939,25 @@ func TestNothingOfACastIsLogged(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(os.Stderr) })
 
 	sender := bearerWith(t, cw.is, "sender-1", nil)
-	pass := mintCastPass(t, h, sender, "film")
+	pass := mintCastPass(t, h, sender, castFilm)
 	session := castSessionOf(t, h, pass)
 	tradeCastPass(h, pass)
 	cw.up.take()
-	do(h, "GET", "/api/v1/cast/items/film/play/master.m3u8?caps=hevc", castHeader(session))
-	upstream := cw.up.take()[0].stream
-	if w := do(h, "GET", "/api/v1/cast/items/film/play/trickplay/thumbnails.vtt", castHeader(session)); w.Code != http.StatusInternalServerError {
+	do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8?caps=hevc", castHeader(session))
+	upstream := cw.up.take()[0].pass
+	if w := do(h, "GET", "/api/v1/cast/items/"+castFilm+"/play/trickplay/thumbnails.vtt", castHeader(session)); w.Code != http.StatusInternalServerError {
 		t.Errorf("the failing upstream: %d %q", w.Code, w.Body)
 	}
-	if w := do(gone, "GET", "/api/v1/cast/items/film/play/master.m3u8?caps=hevc", castHeader(session)); w.Code != http.StatusBadGateway {
+	if w := do(gone, "GET", "/api/v1/cast/items/"+castFilm+"/play/master.m3u8?caps=hevc", castHeader(session)); w.Code != http.StatusBadGateway {
 		t.Errorf("the upstream not reached: %d %q", w.Code, w.Body)
 	}
-	events := `{"sessionId":"s1","events":[{"ts":1,"kind":"hls_fatal","itemId":"film","payload":{` +
+	events := `{"sessionId":"s1","events":[{"ts":1,"kind":"hls_fatal","itemId":"` + castFilm + `","payload":{` +
 		`"reason":"401 for Authorization: Cast ` + session + `","pass":"` + pass + `",` +
-		`"url":"http://x/api/play/film/v0/playlist.m3u8?stream=` + upstream + `"}}]}`
+		`"url":"http://x/api/play/` + castFilm + `/v0/playlist.m3u8?stream=` + upstream + `"}}]}`
 	if w := send(h, "POST", "/api/v1/cast/play/events", castHeader(session), events); w.Code != http.StatusNoContent {
 		t.Errorf("the playback events: %d %q", w.Code, w.Body)
 	}
-	do(h, "GET", "/api/v1/cast/items/other", castHeader(session))
+	do(h, "GET", "/api/v1/cast/items/"+castOther, castHeader(session))
 	do(h, "DELETE", "/api/v1/cast/session", castHeader(session))
 	do(h, "GET", "/api/v1/cast/session", castHeader(session))
 	tradeCastPass(h, "cpass_"+strings.Repeat("B", 43))

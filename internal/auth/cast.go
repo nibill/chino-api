@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"errors"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -15,23 +17,47 @@ import (
 // castMark marks the user part of an upstream pass, the stream pass
 // chino-api hands chino-stream and katalog-manager for a cast session's
 // media request: ;cast= and the session's number, right after the account's
-// id, before the rights' marks, so that every reader of the marks from the
-// end reads the rights as for any pass. chino-api itself takes no pass whose
-// account's id holds a ";" (VerifyPass): an upstream pass, which a client
-// must never see, opens nothing on chino-api's routes.
+// id, then itemMark and the session's title, before the rights' marks, so
+// that every reader of the marks from the end reads the rights as for any
+// pass. chino-api itself takes no pass whose account's id holds a ";"
+// (VerifyPass): an upstream pass, which a client must never see, opens
+// nothing on chino-api's routes.
 const castMark = ";cast="
 
+// itemMark holds an upstream pass to one title: chino-stream answers it for
+// the title whose id is the mark's value, byte for byte, and for no other
+// (its README, "Stream passes").
+const itemMark = ";item="
+
+// castItemID is the shape of a catalog's title id: a UUID, in lower case, as
+// katalog-api writes it and chino-stream compares it with its paths.
+var castItemID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// CastItemID reports whether id is of the shape of a catalog's title id (a
+// lower-case UUID), the only one a cast session is made for and an upstream
+// pass carries.
+func CastItemID(id string) bool { return castItemID.MatchString(id) }
+
+// ErrCastItem refuses an upstream pass for a title id that is not of the
+// catalog's shape (CastItemID): nothing is signed for it.
+var ErrCastItem = errors.New("no upstream pass for a title id that is not a lower-case UUID")
+
 // MintCast is the upstream pass of the cast session id of userID, a person
-// with the rights r, good until exp: the same value for every exp, so that
-// the requests of a session within one window of chino-api's
-// (internal/http, castPassUntil) go upstream with one pass. ErrPassSubject
-// as MintPass.
-func (s *Signer) MintCast(userID string, id int64, r Rights, exp time.Time) (string, error) {
+// with the rights r, for the title item, good until exp: the same value for
+// every exp, so that the requests of a session within one window of
+// chino-api's (internal/http, castPassUntil) go upstream with one pass. Its
+// user part is <userID>;cast=<id>;item=<item><the marks of r>, the cap last.
+// ErrPassSubject as MintPass; ErrCastItem for an item of another shape than
+// the catalog's.
+func (s *Signer) MintCast(userID string, id int64, item string, r Rights, exp time.Time) (string, error) {
 	user, err := passUser(userID, r)
 	if err != nil {
 		return "", err
 	}
-	return s.mintUntil(userID+castMark+strconv.FormatInt(id, 10)+user[len(userID):], exp), nil
+	if !CastItemID(item) {
+		return "", ErrCastItem
+	}
+	return s.mintUntil(userID+castMark+strconv.FormatInt(id, 10)+itemMark+item+user[len(userID):], exp), nil
 }
 
 // PassMarks are the marks a stream pass of a person with the rights r

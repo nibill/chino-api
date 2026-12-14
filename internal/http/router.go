@@ -128,8 +128,10 @@ func NewRouter(cfg config.Config, st *store.Store, events *eventsse.Broker) (htt
 			r.Post("/me/stream-token", postStreamToken(signer, st))
 			// A cast pass for one title, which the phone hands the TV app
 			// it casts to: good once and for 60 seconds, traded there for
-			// a session of the person's for that title alone (cast.go).
-			r.With(title).Post("/me/items/{id}/cast-pass", postCastPass(st, kc, streamKC, signer))
+			// a session of the person's for that title alone (cast.go),
+			// whose id is of the catalog's shape (castItemShape), asked
+			// before the title gate asks the catalog.
+			r.With(castItemShape, title).Post("/me/items/{id}/cast-pass", postCastPass(st, kc, streamKC, signer))
 			// The phone stops casting: every cast session of the person's
 			// ends, or those of one title (?item=), and so does a pass not
 			// traded yet (cast.go).

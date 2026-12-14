@@ -65,6 +65,26 @@ var (
 		Help: "HTTP requests served by chino-api, by route + status.",
 	}, []string{"route", "status"})
 
+	// A cast session's answers from upstream that did not go to the TV as
+	// they came, by route pattern and why (internal/http, castWriter):
+	// "pass" (it held the upstream pass, 502), "pass_cut" (it held it, and
+	// was cut off once bytes of it were out), "part", "encoded",
+	// "too_long" (a text it can't clean whole, 502), "upstream_refused"
+	// (upstream refused chino-api's pass, 502). Each is a fault of chino-api
+	// or of upstream, logged with the route and the session; none a TV's.
+	CastAnswersRefused = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "chino_api_cast_answers_refused_total",
+		Help: "A cast session's upstream answers not passed on, by route and reason.",
+	}, []string{"route", "reason"})
+
+	// A cast session's upstream answers that went to the TV with the
+	// upstream pass taken out of them, by route pattern and where it was:
+	// "body" or "header".
+	CastPassCleaned = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "chino_api_cast_pass_cleaned_total",
+		Help: "A cast session's upstream answers the upstream pass was taken out of, by route and where.",
+	}, []string{"route", "where"})
+
 	HTTPDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "chino_api_http_request_duration_seconds",
 		Help:    "End-to-end HTTP request latency.",

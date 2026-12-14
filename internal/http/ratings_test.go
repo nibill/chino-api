@@ -369,7 +369,12 @@ func TestEveryRouteOfOneTitleIs404ForATitleAboveTheCap(t *testing.T) {
 			upstream()
 			for _, c := range creds {
 				w := do(h, method, path+c.query, c.header)
-				if w.Code != http.StatusNotFound || w.Body.String() != "not found\n" {
+				if strings.HasSuffix(route, "/cast-pass") {
+					// Its ids are the catalog's alone, refused before the
+					// gate (castItemShape); the gate holds for those
+					// (TestACastPassAboveTheSendersCapIsRefused).
+					refusedWith(t, method+" "+path+", "+c.name, w, http.StatusBadRequest, "cast_item_invalid")
+				} else if w.Code != http.StatusNotFound || w.Body.String() != "not found\n" {
 					t.Errorf("%s %s, %s: %d %q, want 404 not found", method, path, c.name, w.Code, w.Body)
 				}
 				if got := asked(upstream()); len(got) != 0 {

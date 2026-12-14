@@ -40,7 +40,7 @@ of what chino-api keeps (progress, watched, finished titles, Continue
 Watching, account deletion and the writes refused after it, a capped viewer's
 lists, the account's settings, a database error's answer, lists by kind, a
 report joining its GitLab issue, a report's tracker, the account lock, cast
-passes and sessions: 108 of the 307) need a
+passes and sessions: 114 of the 317) need a
 PostgreSQL in which they may create and drop schemas, named by
 `CHINO_API_TEST_DATABASE_URL`; each works in a schema of its own and drops it.
 Without it they are skipped, and where `CI` is set (GitHub's runners set it)
@@ -114,15 +114,20 @@ inside its cluster ([how it is deployed](https://github.com/zaentrum/zaentrum/bl
   store's codes and the lists' `kind` and `include`, and one that its
   `AppConfig` has the fields `/api/config` answers, `features` among them,
   and no other.
-- Casting (`/api/v1/cast/`): the upstream is a fake that copies the query
-  into its playlists as chino-stream does; that a real chino-stream's every
-  answer is cleaned of the upstream pass, and that the Android TV app's
-  player sends the `Cast` header on its segment requests, are unchecked. The
-  cleaning takes out the pass as it is, and refuses an answer that holds it
-  percent-encoded; a copy of it encoded otherwise (base64, or in the bytes of
-  a file that goes as it comes, percent-encoded) would not be found. A part
-  of a segment (a range) is watched only for what of the pass it holds
-  whole.
+- Casting (`/api/v1/cast/`): the upstream is a fake that takes the session's
+  pass in `Authorization: Stream` as chino-stream does since e36d558b,
+  writing it into no answer and refusing another title `403`, with a copy of
+  chino-stream's verifier (`cast_stream_test.go`), and katalog-manager's
+  pictures in `?stream=`; the pass a session's request goes upstream with is
+  also recorded (`recordedCastPass`), and was checked against chino-stream's
+  own verifier out of this tree. That a real chino-stream and
+  katalog-manager answer every request of a session so, and that the Android
+  TV app's player sends the `Cast` header on its segment requests, are
+  unchecked. What is still read: a text answer and every header, cleaned of
+  the pass as it is and refused where it holds it percent-encoded (a copy
+  encoded otherwise, base64 among them, would not be found), and a picture,
+  watched for the pass whole in one answer. Media and file bytes are not
+  read: a pass in them would reach the TV.
 - The process's start (`cmd/server`) has no test, the hourly sweep of the
   cast passes and sessions it starts among it (`store.SweepCast` itself has
   one).
