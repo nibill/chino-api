@@ -163,8 +163,9 @@ func (s *Store) ListContinueWatching(ctx context.Context, userID string, limit i
 
 // MarkWatched inserts (or refreshes) a watched_history row for each of
 // itemIDs, in one statement: the episodes of one file are watched together.
-// Idempotent: re-watching bumps watched_at to now() so the most-recent watch
-// wins. A mark older than a position of the same play saved meanwhile joins
+// Re-watching bumps watched_at to now() so the most-recent watch wins, and
+// adds a viewing (addViewings) unless the mark is of the play it already
+// holds. A mark older than a position of the same play saved meanwhile joins
 // it (markJoinsItsPlay). ErrAccountDeleted once the account's deletion has
 // begun (asAccount).
 func (s *Store) MarkWatched(ctx context.Context, userID string, itemIDs ...string) error {
@@ -174,6 +175,9 @@ func (s *Store) MarkWatched(ctx context.Context, userID string, itemIDs ...strin
 	}
 	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
 		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
+		if err := addViewings(ctx, tx, userID, itemIDs, "now()"); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx,
@@ -202,6 +206,9 @@ func (s *Store) MarkWatchedPlayed(ctx context.Context, userID string, ago time.D
 		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
 			return err
 		}
+		if err := addViewings(ctx, tx, userID, itemIDs, "now() - ($3::double precision * interval '1 millisecond')", max(ago, 0).Milliseconds()); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO watched_history AS w (user_id, item_id, watched_at)
 			 SELECT $1, id, now() - ($3::double precision * interval '1 millisecond') FROM unnest($2::text[]) AS t(id)
@@ -212,6 +219,31 @@ func (s *Store) MarkWatchedPlayed(ctx context.Context, userID string, ago time.D
 		}
 		return markJoinsItsPlay(ctx, tx, userID, itemIDs)
 	})
+}
+
+// addViewings adds a viewing of each of userID's itemIDs at at (a SQL
+// expression for the time; arg is its $3, if it has one): every mark made
+// is a viewing, the player's at the end of a play and the watched toggle's
+// alike - both reach the store as a mark, and the simplest rule that is the
+// same for both is that a mark adds one. Taking a mark off removes none
+// (UnmarkWatched). The one exception is a play marked again as it goes on:
+// the player marks a title where its credits begin and again with every
+// position it saves after, which moves the mark along (markGoesOn) - a mark
+// no older than the title's position is of the play it already holds and
+// adds none, so that one play is one viewing; a title started again saves
+// a position after its mark, and its next mark is a new viewing. It runs
+// before the mark is written, in the same transaction, after lockRows.
+func addViewings(ctx context.Context, tx pgx.Tx, userID string, itemIDs []string, at string, arg ...any) error {
+	_, err := tx.Exec(ctx,
+		`INSERT INTO viewings (user_id, item_id, watched_at)
+		 SELECT $1::varchar, t.id, `+at+` FROM unnest($2::text[]) AS t(id)
+		  WHERE NOT EXISTS (
+		    SELECT 1 FROM watched_history w
+		      JOIN playback_progress p ON p.user_id = w.user_id AND p.item_id = w.item_id
+		     WHERE w.user_id = $1 AND w.item_id = t.id
+		       AND w.watched_at >= p.updated_at)`,
+		append([]any{userID, itemIDs}, arg...)...)
+	return err
 }
 
 // markJoinsItsPlay moves the marks of userID's itemIDs that are older than
@@ -295,10 +327,54 @@ func (s *Store) ListWatched(ctx context.Context, userID string, limit, offset in
 	return out, rows.Err()
 }
 
+// Viewing is one time an account watched an item.
+type Viewing struct {
+	ItemID    string
+	WatchedAt time.Time
+}
+
+// ListViewings returns the account's viewings, newest first (the same time
+// by the order they were kept, the later first), limit of them from offset.
+// It returns every viewing kept, whatever has become of the title: what the
+// account may see of it is for the caller to decide as the watched list's
+// does, one title at a time against the catalog (listWatched).
+func (s *Store) ListViewings(ctx context.Context, userID string, limit, offset int) ([]Viewing, error) {
+	if s == nil || s.p == nil || userID == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 60
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.p.Query(ctx,
+		`SELECT item_id, watched_at
+		 FROM viewings
+		 WHERE user_id = $1
+		 ORDER BY watched_at DESC, id DESC
+		 LIMIT $2 OFFSET $3`,
+		userID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Viewing
+	for rows.Next() {
+		var v Viewing
+		if err := rows.Scan(&v.ItemID, &v.WatchedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // UnmarkWatched removes the watched_history row of each of itemIDs, so the
 // items stop showing the "watched" badge and re-enter Continue Watching if
 // a progress row still exists. Idempotent — deleting an absent row is a
-// no-op. ErrAccountDeleted once the account's deletion has begun (asAccount).
+// no-op. The viewings kept stay (ListViewings). ErrAccountDeleted once the
+// account's deletion has begun (asAccount).
 func (s *Store) UnmarkWatched(ctx context.Context, userID string, itemIDs ...string) error {
 	itemIDs = distinct(itemIDs)
 	if s == nil || s.p == nil || userID == "" || len(itemIDs) == 0 {
