@@ -118,6 +118,7 @@ func rowsOf(t *testing.T, st *Store, userID string) map[string]int {
 	for table, q := range map[string]string{
 		"playback_progress":  `SELECT count(*) FROM playback_progress WHERE user_id = $1`,
 		"watched_history":    `SELECT count(*) FROM watched_history WHERE user_id = $1`,
+		"viewings":           `SELECT count(*) FROM viewings WHERE user_id = $1`,
 		"likes":              `SELECT count(*) FROM likes WHERE user_id = $1`,
 		"watchlist":          `SELECT count(*) FROM watchlist WHERE user_id = $1`,
 		"watchlists":         `SELECT count(*) FROM watchlists WHERE user_id = $1`,

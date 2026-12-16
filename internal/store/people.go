@@ -95,6 +95,9 @@ func (s *Store) deleteUserData(ctx context.Context, userID string, lockToo bool)
 		{&d.Deleted.Watchlists, `DELETE FROM watchlists WHERE user_id = $1`},
 		{&d.Deleted.Progress, `DELETE FROM playback_progress WHERE user_id = $1`},
 		{&d.Deleted.Watched, `DELETE FROM watched_history WHERE user_id = $1`},
+		// The account's viewings (ListViewings), which the answer does not
+		// count: Watched counts the marks.
+		{new(int64), `DELETE FROM viewings WHERE user_id = $1`},
 		{&d.Deleted.Likes, `DELETE FROM likes WHERE user_id = $1`},
 		{&d.Deleted.LegacyWatchlist, `DELETE FROM watchlist WHERE user_id = $1`},
 		{&d.Deleted.Settings, `DELETE FROM account_settings WHERE user_id = $1`},
