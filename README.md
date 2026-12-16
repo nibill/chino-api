@@ -236,10 +236,19 @@ signed in to a deleted account elsewhere signs it out on `401`
 ### The account's settings
 
 `GET /api/v1/me/settings` answers the settings the account keeps, the same on
-every device it signs in on: `{"watchlist_by_kind": false}`, whether every
-list shows its movies and its shows apart, `false` while nothing is set.
+every device it signs in on: `{"watchlist_by_kind": false, "home_rows_hidden": []}`,
+whether every list shows its movies and its shows apart, `false` while nothing
+is set, and the rows of home the person switched off (change 16.C28), by id:
+`continue-watching`, `next-up`, `recently-added-movies`, `recently-added-shows`,
+`top-rated`; empty, which it is while nothing is set, shows every row.
 `PATCH /api/v1/me/settings` with `{"watchlist_by_kind": true}` sets it and
-answers the settings as kept; `null` puts it back to `false`. They are kept by
+answers the settings as kept; `null` puts it back to `false`. `{"home_rows_hidden":
+{"add": ["next-up"], "remove": ["top-rated"]}}` sends the rows a device changed
+and no others: the server applies them to the list it holds, so a change made on
+another device from an older copy is kept; the list stays each row once, in the
+order of home. Either key may be left out, a row already off stays off on `add`
+and a row already on stays on on `remove`, and one id in both lists is refused.
+They are kept by
 the account's subject (migration 006, `account_settings`) and deleted with
 its data. A request that is refused changes nothing, the fields beside the
 refused one neither, and answers `400` with a code, the values it needs, and a
@@ -249,14 +258,17 @@ line for the log; a code that needs no values sends no `values`:
 |---|---|
 | `{"error": "setting_unknown", "values": {"name": "…"}, "detail": "…"}` | a field the store does not keep (the first such, by name) |
 | `{"error": "watchlist_by_kind_invalid", "detail": "…"}` | a value of `watchlist_by_kind` that is neither `true`, `false` nor `null` |
+| `{"error": "home_rows_hidden_invalid", "detail": "…"}` | a value of `home_rows_hidden` that is not an object of `add` and `remove`, each a list of the ids above (a plain list and `null` are not), or an id in both |
 | `bad json`, as plain text | a body that is no JSON object: one that names a field twice, has more than white space after the object, or is longer than 4096 bytes, too |
 
 Without a database nothing is kept: the settings answer their first values, a
 `PATCH` the store takes answers `404` `list not found`, as creating, renaming
 or deleting a list answers without one, and `GET /api/config` says
-`features.watchlist_kinds: false`, so the apps leave the setting out. With
+`features.watchlist_kinds: false` and `features.home_rows: false`, so the apps
+leave the settings out. With
 sign-in off (`OIDC_ENABLED=false`) a request has no account: the routes
-answer `401`, and `features.watchlist_kinds` is `false` as well.
+answer `401`, and `features.watchlist_kinds` and `features.home_rows` are `false`
+as well. The apps offer the home group of settings where `features.home_rows` is true.
 
 ### The account lock
 

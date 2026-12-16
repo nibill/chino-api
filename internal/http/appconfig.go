@@ -52,7 +52,9 @@ func appConfig(cfg config.Config, keepsSettings bool) http.HandlerFunc {
 			// /api/v1/me/settings, watchlist_by_kind), and a list is
 			// answered by kind (?kind=, ?include=counts); without a
 			// database, or with sign-in off, nothing is kept, and a client
-			// leaves the setting out. extensions: the platform serves what
+			// leaves the setting out. home_rows: the account keeps the home rows it
+			// switched off (home_rows_hidden, change 16.C28), true where the
+			// settings store is kept, as for watchlist_kinds. extensions: the platform serves what
 			// its addons add to the apps, at
 			// /api/portal/contributions/chino (EXTENSIONS_ENABLED); a client
 			// asks nothing of a server where it is false.
@@ -60,6 +62,7 @@ func appConfig(cfg config.Config, keepsSettings bool) http.HandlerFunc {
 				"feedback":        feedbackEnabled(cfg),
 				"downloads":       cfg.DownloadsEnabled,
 				"watchlist_kinds": keepsSettings && cfg.OIDCEnabled,
+				"home_rows":       keepsSettings && cfg.OIDCEnabled,
 				"extensions":      cfg.ExtensionsEnabled,
 			},
 		}

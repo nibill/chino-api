@@ -3,16 +3,19 @@ package http
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/zaentrum/chino-api/internal/config"
 	"github.com/zaentrum/chino-api/internal/eventsse"
+	"github.com/zaentrum/chino-api/internal/store"
 )
 
 const settingsRoute = "/api/v1/me/settings"
@@ -21,9 +24,16 @@ const settingsRoute = "/api/v1/me/settings"
 const (
 	unknownTheme   = `{"error":"setting_unknown","values":{"name":"theme"},"detail":"the settings store keeps no such field"}` + "\n"
 	byKindInvalid  = `{"error":"watchlist_by_kind_invalid","detail":"watchlist_by_kind takes true, false or null"}` + "\n"
-	settingsOff    = `{"watchlist_by_kind":false}` + "\n"
-	settingsByKind = `{"watchlist_by_kind":true}` + "\n"
+	settingsOff    = `{"watchlist_by_kind":false,"home_rows_hidden":[]}` + "\n"
+	settingsByKind = `{"watchlist_by_kind":true,"home_rows_hidden":[]}` + "\n"
+	homeInvalid    = `{"error":"home_rows_hidden_invalid","detail":"home_rows_hidden takes {\"add\": [home row ids], \"remove\": [home row ids]}"}` + "\n"
 )
+
+// settingsWith is the settings as the store answers them with by-kind as
+// given and the home rows hidden that are listed (ids, as JSON text).
+func settingsWith(byKind bool, hidden string) string {
+	return fmt.Sprintf(`{"watchlist_by_kind":%v,"home_rows_hidden":[%s]}`+"\n", byKind, hidden)
+}
 
 // settingsCase is a request of the settings store and the answer it gets.
 type settingsCase struct {
@@ -352,7 +362,7 @@ func Test16C25OpenAPIListsTheSettingsCodes(t *testing.T) {
 			t.Errorf("/v1/me/settings in openapi.yaml does not say %q", want)
 		}
 	}
-	if refusal := yamlBlock(doc, "    SettingRefusal:"); !strings.Contains(refusal, "enum: [setting_unknown, watchlist_by_kind_invalid]") {
+	if refusal := yamlBlock(doc, "    SettingRefusal:"); !strings.Contains(refusal, "enum: [setting_unknown, watchlist_by_kind_invalid, home_rows_hidden_invalid]") {
 		t.Errorf("SettingRefusal does not list both codes:\n%s", refusal)
 	}
 	if list := yamlBlock(doc, "  /v1/me/watchlists/{listId}:"); !strings.Contains(list, "name: kind") || !strings.Contains(list, "enum: [movie, series]") {
@@ -383,4 +393,183 @@ func yamlBlock(doc, header string) string {
 		return strings.Join(lines[i:end], "\n")
 	}
 	return ""
+}
+
+// Change 16.C28, home rows: what the store refuses of home_rows_hidden, it
+// refuses whether or not a database keeps anything, in the form of ADR-0023,
+// part 4 and without values: a plain list, null, anything that is no object
+// of add and remove, an id that is no row, a key besides the two, and an id in
+// both lists. A refused field changes nothing beside it either.
+func Test16C28TheSettingsStoreRefusesWhatIsNoChangeOfHomeRows(t *testing.T) {
+	is := newIssuer(t)
+	h := filesRouter(t, is, "http://katalog-api.invalid", nil)
+	bearer := bearerWith(t, is, "viewer-1", nil)
+	var cases []settingsCase
+	for name, body := range map[string]string{
+		"a plain list":                 `["next-up"]`,
+		"an empty list":                `[]`,
+		"null":                         `null`,
+		"a string":                     `"next-up"`,
+		"a boolean":                    `true`,
+		"an id that is no row":         `{"add":["hero"]}`,
+		"a row's name, not its id":     `{"add":["continue watching"]}`,
+		"one wrong id among right":     `{"remove":["next-up","nope"]}`,
+		"add as a string":              `{"add":"next-up"}`,
+		"add as null":                  `{"add":null}`,
+		"a number among the ids":       `{"add":[1]}`,
+		"a key besides add and remove": `{"add":[],"set":["next-up"]}`,
+		"one id in both lists":         `{"add":["next-up"],"remove":["next-up"]}`,
+	} {
+		cases = append(cases, settingsCase{name, http.MethodPatch, `{"home_rows_hidden":` + body + `}`, http.StatusBadRequest, homeInvalid})
+	}
+	cases = append(cases,
+		settingsCase{"refused by name before a field it does not keep", http.MethodPatch, `{"home_rows_hidden":["x"],"theme":"dark"}`,
+			http.StatusBadRequest, homeInvalid},
+		settingsCase{"a field it does not keep, before it by name", http.MethodPatch, `{"autoplay":2,"home_rows_hidden":["x"]}`,
+			http.StatusBadRequest, `{"error":"setting_unknown","values":{"name":"autoplay"},"detail":"the settings store keeps no such field"}` + "\n"},
+		settingsCase{"without a database, at first", http.MethodGet, ``, http.StatusOK, settingsOff},
+		settingsCase{"without a database, nothing is kept", http.MethodPatch, `{"home_rows_hidden":{"add":["next-up"]}}`,
+			http.StatusNotFound, "list not found\n"},
+	)
+	checkSettings(t, h, bearer, cases)
+	noValues(t, "home_rows_hidden_invalid", []byte(homeInvalid))
+}
+
+// Against Postgres (CHINO_API_TEST_DATABASE_URL): the account keeps the ids
+// of the home rows it switched off, none at first. A request names the rows
+// a device changed: add switches rows off, remove on again; a row already as
+// asked stays; the list stays each row once, in the order home shows them;
+// a request that names only one field leaves the other as it was; a refused
+// request changes nothing; another person's rows are their own.
+func Test16C28TheAccountKeepsTheHomeRowsItSwitchedOff(t *testing.T) {
+	st := testStore(t)
+	is := newIssuer(t)
+	h := filesRouter(t, is, "http://katalog-api.invalid", st)
+	checkSettings(t, h, bearerWith(t, is, "viewer-1", nil), []settingsCase{
+		{"at first", http.MethodGet, ``, http.StatusOK, settingsOff},
+		{"one off", http.MethodPatch, `{"home_rows_hidden":{"add":["next-up"]}}`, http.StatusOK, settingsWith(false, `"next-up"`)},
+		{"kept", http.MethodGet, ``, http.StatusOK, settingsWith(false, `"next-up"`)},
+		{"more off, in the order of home", http.MethodPatch, `{"home_rows_hidden":{"add":["top-rated","continue-watching"]}}`,
+			http.StatusOK, settingsWith(false, `"continue-watching","next-up","top-rated"`)},
+		{"an id twice, and one already off", http.MethodPatch, `{"home_rows_hidden":{"add":["top-rated","top-rated","next-up"]}}`,
+			http.StatusOK, settingsWith(false, `"continue-watching","next-up","top-rated"`)},
+		{"one on again, one off", http.MethodPatch, `{"home_rows_hidden":{"add":["recently-added-shows"],"remove":["continue-watching"]}}`,
+			http.StatusOK, settingsWith(false, `"next-up","recently-added-shows","top-rated"`)},
+		{"a row already on, taken off the list", http.MethodPatch, `{"home_rows_hidden":{"remove":["recently-added-movies"]}}`,
+			http.StatusOK, settingsWith(false, `"next-up","recently-added-shows","top-rated"`)},
+		{"no change", http.MethodPatch, `{"home_rows_hidden":{}}`, http.StatusOK, settingsWith(false, `"next-up","recently-added-shows","top-rated"`)},
+		{"another field leaves the rows", http.MethodPatch, `{"watchlist_by_kind":true}`,
+			http.StatusOK, settingsWith(true, `"next-up","recently-added-shows","top-rated"`)},
+		{"the rows leave another field", http.MethodPatch, `{"home_rows_hidden":{"remove":["next-up"]}}`,
+			http.StatusOK, settingsWith(true, `"recently-added-shows","top-rated"`)},
+		{"a change of nothing", http.MethodPatch, `{}`, http.StatusOK, settingsWith(true, `"recently-added-shows","top-rated"`)},
+		{"a refused id changes nothing, nor the field beside it", http.MethodPatch,
+			`{"watchlist_by_kind":false,"home_rows_hidden":{"add":["x"]}}`, http.StatusBadRequest, homeInvalid},
+		{"still as they were", http.MethodGet, ``, http.StatusOK, settingsWith(true, `"recently-added-shows","top-rated"`)},
+		{"all five", http.MethodPatch,
+			`{"home_rows_hidden":{"add":["top-rated","recently-added-shows","recently-added-movies","next-up","continue-watching"]}}`,
+			http.StatusOK, settingsWith(true, `"continue-watching","next-up","recently-added-movies","recently-added-shows","top-rated"`)},
+		{"none: every row shows", http.MethodPatch,
+			`{"home_rows_hidden":{"remove":["continue-watching","next-up","recently-added-movies","recently-added-shows","top-rated"]}}`,
+			http.StatusOK, settingsByKind},
+	})
+	checkSettings(t, h, bearerWith(t, is, "viewer-2", nil), []settingsCase{
+		{"another person's", http.MethodGet, ``, http.StatusOK, settingsOff},
+	})
+}
+
+// Against Postgres: two devices change the rows from copies that lack each
+// other's change - a phone hides next up, a TV hides top rated, each sending
+// its own row alone - and both rows stay hidden, in either order and when the
+// requests come at once; a device that switches its own row on again takes
+// only that one off.
+func Test16C28TwoDevicesChangesFromOlderCopiesBothStay(t *testing.T) {
+	st := testStore(t)
+	is := newIssuer(t)
+	h := filesRouter(t, is, "http://katalog-api.invalid", st)
+	person := bearerWith(t, is, "viewer-1", nil)
+	checkSettings(t, h, person, []settingsCase{
+		{"the phone", http.MethodPatch, `{"home_rows_hidden":{"add":["next-up"]}}`, http.StatusOK, settingsWith(false, `"next-up"`)},
+		{"the TV, from a copy without it", http.MethodPatch, `{"home_rows_hidden":{"add":["top-rated"]}}`,
+			http.StatusOK, settingsWith(false, `"next-up","top-rated"`)},
+		{"the phone shows its row again, from a copy without the TV's", http.MethodPatch, `{"home_rows_hidden":{"remove":["next-up"]}}`,
+			http.StatusOK, settingsWith(false, `"top-rated"`)},
+	})
+	other := bearerWith(t, is, "viewer-2", nil)
+	var wg sync.WaitGroup
+	for _, id := range store.HomeRows {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if w := send(h, http.MethodPatch, settingsRoute, other, `{"home_rows_hidden":{"add":["`+id+`"]}}`); w.Code != http.StatusOK {
+				t.Errorf("%s: %d %s", id, w.Code, w.Body)
+			}
+		}()
+	}
+	wg.Wait()
+	checkSettings(t, h, other, []settingsCase{
+		{"five devices at once, each its own row", http.MethodGet, ``, http.StatusOK,
+			settingsWith(false, `"continue-watching","next-up","recently-added-movies","recently-added-shows","top-rated"`)},
+	})
+}
+
+// Against Postgres: the home rows a person switched off go with the account's
+// data, and the person is left with every row shown.
+func Test16C28TheHomeRowsGoWithTheAccount(t *testing.T) {
+	st := testStore(t)
+	is := newIssuer(t)
+	fp := newFakePortal(t)
+	h := accountRouter(t, is, fp.URL, deletionToken, st)
+	kid := http.Header{"Authorization": {"Bearer " + is.tokenWith(t, "kid-4", "chino", realm("zaentrum-user"))}}
+	checkSettings(t, h, kid, []settingsCase{
+		{"off", http.MethodPatch, `{"home_rows_hidden":{"add":["next-up"]}}`, http.StatusOK, settingsWith(false, `"next-up"`)},
+	})
+	fp.status, fp.body = http.StatusNoContent, ""
+	if w := do(h, http.MethodDelete, "/api/v1/me", kid); w.Code != http.StatusOK {
+		t.Fatalf("deleted: %d %s", w.Code, w.Body)
+	}
+	checkSettings(t, h, kid, []settingsCase{{"deleted", http.MethodGet, ``, http.StatusOK, settingsOff}})
+}
+
+// openapi.yaml lists home_rows_hidden: in the settings and in their change,
+// as a list of the ids of home's rows, which it names, and its refusal code in
+// the settings' refusals.
+func Test16C28OpenAPIListsTheHomeRows(t *testing.T) {
+	doc := string(openapi)
+	for _, schema := range []string{"    Settings:", "    SettingsChange:"} {
+		block := yamlBlock(doc, schema)
+		if !strings.Contains(block, "home_rows_hidden:") || !strings.Contains(block, `$ref: "#/components/schemas/HomeRowId"`) {
+			t.Errorf("%s in openapi.yaml has no home_rows_hidden of HomeRowId", strings.TrimSpace(schema))
+		}
+	}
+	ids := yamlBlock(doc, "    HomeRowId:")
+	for _, id := range store.HomeRows {
+		if !strings.Contains(ids, id) {
+			t.Errorf("HomeRowId in openapi.yaml does not name the row %s", id)
+		}
+	}
+	if refusal := yamlBlock(doc, "    SettingRefusal:"); !strings.Contains(refusal, "home_rows_hidden_invalid") {
+		t.Errorf("SettingRefusal does not list home_rows_hidden_invalid:\n%s", refusal)
+	}
+	if settings := yamlBlock(doc, "  /v1/me/settings:"); !strings.Contains(settings, "home_rows_hidden_invalid") {
+		t.Error("/v1/me/settings in openapi.yaml does not say home_rows_hidden_invalid")
+	}
+}
+
+// features.home_rows (change 16.C28) is true exactly where the account keeps
+// its settings: with a database and sign-in on.
+func Test16C28AppConfigSaysWhetherTheAccountKeepsHomeRows(t *testing.T) {
+	for _, keeps := range []bool{true, false} {
+		for _, signIn := range []bool{true, false} {
+			w := httptest.NewRecorder()
+			appConfig(config.Config{OIDCEnabled: signIn}, keeps)(w, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+			if got, ok := featuresOf(t, w)["home_rows"]; !ok || got != (keeps && signIn) {
+				t.Errorf("keeps settings %v, sign-in %v: features.home_rows = %v (present %v)", keeps, signIn, got, ok)
+			}
+		}
+	}
+	h := filesRouter(t, newIssuer(t), "http://katalog-api.invalid", nil)
+	if f := featuresOf(t, do(h, http.MethodGet, "/api/config", nil)); f["home_rows"] {
+		t.Error("without a database: features.home_rows = true")
+	}
 }

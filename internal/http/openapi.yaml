@@ -508,7 +508,11 @@ paths:
             Refused, and nothing changed. setting_unknown: a field the store
             does not keep, named in values.name (the first such field, in the
             order of their names). watchlist_by_kind_invalid: a value of
-            watchlist_by_kind that is neither true, false nor null. A body
+            watchlist_by_kind that is neither true, false nor null.
+            home_rows_hidden_invalid: a value of home_rows_hidden that is
+            not an object of add and remove, each a list of ids of home's rows (a
+            plain list and null are of another shape), an id that is no row, or an
+            id in both lists. A body
             that is no JSON object, names a field twice, has more than white
             space after the object, or is longer than 4096 bytes is answered
             "bad json", as plain text.
@@ -520,6 +524,8 @@ paths:
                   value: { error: setting_unknown, values: { name: theme }, detail: the settings store keeps no such field }
                 watchlist_by_kind_invalid:
                   value: { error: watchlist_by_kind_invalid, detail: "watchlist_by_kind takes true, false or null" }
+                home_rows_hidden_invalid:
+                  value: { error: home_rows_hidden_invalid, detail: "home_rows_hidden takes {\"add\": [home row ids], \"remove\": [home row ids]}" }
             text/plain:
               schema: { type: string, example: bad json }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -2299,7 +2305,7 @@ components:
         features:
           type: object
           description: What this server offers; a client shows each only where it is true
-          required: [feedback, downloads, watchlist_kinds, extensions]
+          required: [feedback, downloads, watchlist_kinds, home_rows, extensions]
           properties:
             feedback:
               type: boolean
@@ -2319,6 +2325,13 @@ components:
                 (GET and PATCH /api/v1/me/settings, watchlist_by_kind), and a list
                 is answered by kind (kind, include=counts): true on a server with
                 a database and sign-in on. False, a client leaves the setting out.
+            home_rows:
+              type: boolean
+              description: >-
+                The account keeps the rows of home it switched off (GET and PATCH
+                /api/v1/me/settings, home_rows_hidden): true on a server with a
+                database and sign-in on. False, a client leaves the home group out
+                of settings and shows every row.
             extensions:
               type: boolean
               description: >-
@@ -2761,11 +2774,18 @@ components:
             series: { type: integer, description: series, episodes and every other kind, example: 3 }
     Settings:
       type: object
-      required: [watchlist_by_kind]
+      required: [watchlist_by_kind, home_rows_hidden]
       properties:
         watchlist_by_kind:
           type: boolean
           description: Whether every list shows its movies and its shows apart; false while nothing is set
+        home_rows_hidden:
+          type: array
+          items: { $ref: "#/components/schemas/HomeRowId" }
+          description: >-
+            The rows of home the person switched off, each once, in the order home
+            shows them; home leaves them out. Empty, which it is while nothing is
+            set, shows every row.
     SettingsChange:
       type: object
       additionalProperties: false
@@ -2774,6 +2794,27 @@ components:
           type: boolean
           nullable: true
           description: null puts it back to false
+        home_rows_hidden:
+          type: object
+          additionalProperties: false
+          description: >-
+            The rows this device changed, applied to the list the server holds, so a
+            change another device made meanwhile is kept. An id twice in one list
+            counts once; an id in both lists is refused (home_rows_hidden_invalid),
+            as is any other shape, a plain list and null among them.
+          properties:
+            add:
+              type: array
+              items: { $ref: "#/components/schemas/HomeRowId" }
+              description: Rows the device switched off; a row already off stays off
+            remove:
+              type: array
+              items: { $ref: "#/components/schemas/HomeRowId" }
+              description: Rows the device switched on again; a row already on stays on
+    HomeRowId:
+      type: string
+      enum: [continue-watching, next-up, recently-added-movies, recently-added-shows, top-rated]
+      description: A row of home (section 4.6.2) that a person can switch off
     SettingRefusal:
       type: object
       required: [error, detail]
@@ -2782,10 +2823,10 @@ components:
         a line of English for the log and for details, never a sentence for
         a person. A code that needs no values sends no values.
       properties:
-        error: { type: string, enum: [setting_unknown, watchlist_by_kind_invalid] }
+        error: { type: string, enum: [setting_unknown, watchlist_by_kind_invalid, home_rows_hidden_invalid] }
         values:
           type: object
-          description: setting_unknown alone; watchlist_by_kind_invalid sends none
+          description: setting_unknown alone; watchlist_by_kind_invalid and home_rows_hidden_invalid send none
           properties:
             name: { type: string, description: The field the store does not keep }
         detail: { type: string }

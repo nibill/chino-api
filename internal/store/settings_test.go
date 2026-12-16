@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
 
@@ -25,13 +26,19 @@ func Test16C25TheAccountKeepsItsSettings(t *testing.T) {
 		{"on again", "viewer-1", SettingsChange{WatchlistByKind: &on}, Settings{WatchlistByKind: true}},
 	} {
 		got, err := st.ChangeSettings(ctx, step.user, step.change)
-		if err != nil || got != step.want {
+		if err != nil || !sameSettings(got, step.want) {
 			t.Errorf("%s: %+v, %v; want %+v", step.name, got, err, step.want)
 		}
-		if read, err := st.GetSettings(ctx, step.user); err != nil || read != step.want {
+		if read, err := st.GetSettings(ctx, step.user); err != nil || !sameSettings(read, step.want) {
 			t.Errorf("%s, read: %+v, %v; want %+v", step.name, read, err, step.want)
 		}
 	}
+}
+
+// sameSettings is whether a and b are the same settings; no rows hidden is
+// the same whether nil or empty.
+func sameSettings(a, b Settings) bool {
+	return a.WatchlistByKind == b.WatchlistByKind && slices.Equal(a.HomeRowsHidden, b.HomeRowsHidden)
 }
 
 // With no database nothing is kept, and the settings are the first values.
@@ -39,10 +46,10 @@ func Test16C25SettingsWithoutADatabase(t *testing.T) {
 	ctx := context.Background()
 	on := true
 	var none *Store
-	if got, err := none.ChangeSettings(ctx, "viewer-1", SettingsChange{WatchlistByKind: &on}); err != nil || got != (Settings{}) {
+	if got, err := none.ChangeSettings(ctx, "viewer-1", SettingsChange{WatchlistByKind: &on}); err != nil || !sameSettings(got, Settings{}) {
 		t.Errorf("no store: %+v, %v", got, err)
 	}
-	if got, err := none.GetSettings(ctx, "viewer-1"); err != nil || got != (Settings{}) {
+	if got, err := none.GetSettings(ctx, "viewer-1"); err != nil || !sameSettings(got, Settings{}) {
 		t.Errorf("no store, read: %+v, %v", got, err)
 	}
 }
