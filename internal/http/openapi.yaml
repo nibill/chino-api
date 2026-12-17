@@ -1044,6 +1044,56 @@ paths:
           description: No bearer, or one that is not valid
         "502":
           description: The catalog failed for a title, so that the month cannot be counted or listed whole
+  /v1/me/items/{id}/watched:
+    post:
+      summary: Mark a title as watched, now or on a day the viewer chose
+      description: >-
+        Written for every episode of the file the title plays, one viewing for
+        each (16.C29); a title that is already marked adds another, a rewatch.
+        The mark's time is the latest viewing's. Without a body the viewing is
+        now's. With played_ms_ago it is at now() minus that age, a mark a
+        phone kept without a connection. With watched_on (16.C30) it is at noon
+        of that day in the viewer's zone tz, so that it falls on that day in
+        the watch history; where that noon is still to come (the day is today)
+        it is now. A day before the mark's time adds its viewing and leaves
+        the mark where it is. watched_on and played_ms_ago are not sent together.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - { name: tz, in: query, required: false, description: "The viewer's IANA time zone, such as Europe/Zurich; required with watched_on and read only then", schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                played_ms_ago:
+                  type: integer
+                  format: int64
+                  description: How long before the request the title was finished, in milliseconds; below 0 counts as 0
+                watched_on:
+                  type: string
+                  format: date
+                  example: "2026-11-11"
+                  description: The day the title was watched, YYYY-MM-DD in the viewer's zone, today or earlier
+      responses:
+        "204":
+          description: Marked
+        "400":
+          description: >-
+            Not JSON, or a tz that is missing or no zone with watched_on (plain
+            text), or a refusal as ADR-0023 part 4 has it - watched_on_invalid
+            (not a day YYYY-MM-DD, or sent with played_ms_ago) and
+            watched_on_in_future (a day after today in the viewer's zone)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WatchedOnRefusal" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/AccountBusy" }
   /v1/me/watchlists:
     get:
       summary: List the caller's named watchlists
@@ -2905,6 +2955,16 @@ components:
           description: setting_unknown alone; watchlist_by_kind_invalid and home_rows_hidden_invalid send none
           properties:
             name: { type: string, description: The field the store does not keep }
+        detail: { type: string }
+    WatchedOnRefusal:
+      type: object
+      required: [error, detail]
+      description: >-
+        ADR-0023, part 4: the case's code and a line of English for the log
+        and for details, never a sentence for a person. Neither code needs
+        values, so none are sent.
+      properties:
+        error: { type: string, enum: [watched_on_invalid, watched_on_in_future] }
         detail: { type: string }
     LockChange:
       type: object
