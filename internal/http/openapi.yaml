@@ -968,6 +968,82 @@ paths:
           description: Not modified (If-None-Match matched the ETag)
         "404":
           description: The person has no portrait
+  /v1/me/viewings/months:
+    get:
+      summary: The months the viewer watched in, with a count each
+      description: >-
+        Every viewing counts (a title watched twice in a month is two), under
+        the choice kind and in the viewer's time zone tz: a viewing belongs to
+        the month it falls in there. Only what the account can see is
+        counted; a title the catalog does not serve the viewer (gone, or above
+        the viewer's cap) is not, so a month's count is the number of rows
+        GET /v1/me/viewings gives for it. Newest month first, a month of none
+        left out; an empty history gives an empty list. (16.C29)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [all, movies, shows], default: all } }
+        - { name: tz, in: query, required: true, description: "The viewer's IANA time zone, such as Europe/Zurich", schema: { type: string } }
+      responses:
+        "200":
+          description: The months
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [months]
+                properties:
+                  months:
+                    type: array
+                    items:
+                      type: object
+                      required: [month, count]
+                      properties:
+                        month: { type: string, example: "2026-11", description: "Calendar month in the viewer's zone, YYYY-MM" }
+                        count: { type: integer, minimum: 1 }
+              example: { months: [{ month: "2026-11", count: 12 }, { month: "2026-10", count: 4 }] }
+        "400":
+          description: A kind that is not all, movies or shows, a tz that is missing or no zone, or one of them given twice (plain text)
+        "401":
+          description: No bearer, or one that is not valid
+        "502":
+          description: The catalog could not say the titles' kinds
+  /v1/me/viewings:
+    get:
+      summary: One month's viewings, newest first
+      description: >-
+        One row for each viewing, so a title watched twice in the month is two
+        rows. Each row is the title as /v1/me/watched gives it, with
+        watched_at as RFC 3339 in the viewer's zone (its offset, Z for UTC),
+        so that the app shows the day there. count is the month's number of
+        viewings under the choice across all pages; limit and offset page them
+        (as /v1/me/watched). A title the catalog does not serve the viewer is
+        neither listed nor counted. (16.C29)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: month, in: query, required: true, description: "YYYY-MM, in the viewer's zone", schema: { type: string, example: "2026-11" } }
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [all, movies, shows], default: all } }
+        - { name: tz, in: query, required: true, description: "The viewer's IANA time zone", schema: { type: string } }
+        - { name: limit, in: query, required: false, description: "1 to 200; another value is the default", schema: { type: integer, default: 60 } }
+        - { name: offset, in: query, required: false, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: The page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, items]
+                properties:
+                  count: { type: integer, minimum: 0 }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Item" }
+        "400":
+          description: A month that is not YYYY-MM, a kind that is not all, movies or shows, a tz that is missing or no zone, or one of them given twice (plain text)
+        "401":
+          description: No bearer, or one that is not valid
+        "502":
+          description: The catalog failed for a title, so that the month cannot be counted or listed whole
   /v1/me/watchlists:
     get:
       summary: List the caller's named watchlists

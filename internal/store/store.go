@@ -370,6 +370,61 @@ func (s *Store) ListViewings(ctx context.Context, userID string, limit, offset i
 	return out, rows.Err()
 }
 
+// AllViewings returns every viewing of the account, newest first (as
+// ListViewings), without a page: a count by month and zone needs all of them.
+func (s *Store) AllViewings(ctx context.Context, userID string) ([]Viewing, error) {
+	if s == nil || s.p == nil || userID == "" {
+		return nil, nil
+	}
+	rows, err := s.p.Query(ctx,
+		`SELECT item_id, watched_at
+		 FROM viewings
+		 WHERE user_id = $1
+		 ORDER BY watched_at DESC, id DESC`,
+		userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Viewing
+	for rows.Next() {
+		var v Viewing
+		if err := rows.Scan(&v.ItemID, &v.WatchedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// ViewingsBetween is AllViewings for the viewings at or after from and
+// before to, newest first.
+func (s *Store) ViewingsBetween(ctx context.Context, userID string, from, to time.Time) ([]Viewing, error) {
+	if s == nil || s.p == nil || userID == "" {
+		return nil, nil
+	}
+	// watched_at is a timestamp without a zone, kept as UTC.
+	rows, err := s.p.Query(ctx,
+		`SELECT item_id, watched_at
+		 FROM viewings
+		 WHERE user_id = $1 AND watched_at >= $2::timestamp AND watched_at < $3::timestamp
+		 ORDER BY watched_at DESC, id DESC`,
+		userID, from.UTC(), to.UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Viewing
+	for rows.Next() {
+		var v Viewing
+		if err := rows.Scan(&v.ItemID, &v.WatchedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // UnmarkWatched removes the watched_history row of each of itemIDs, so the
 // items stop showing the "watched" badge and re-enter Continue Watching if
 // a progress row still exists. Idempotent — deleting an absent row is a
