@@ -726,6 +726,16 @@ says whether it may offer them. Two routes serve it.
   it was watched again since. Without a body the mark is now's, as before.
   A mark older than a position of the same play (the phone sends its
   positions first) takes the position's time, as below.
+  It also takes `watched_on` (16.C30), the day a mark set by hand was
+  watched, `YYYY-MM-DD` in the viewer's time zone, which the request names
+  in the query as `tz` (an IANA name, as `GET /api/v1/me/viewings` has it;
+  required with `watched_on`). The viewing is at noon of that day in the
+  zone, or now where the day is today and noon is still to come. It always
+  adds a viewing (a title marked again is a rewatch) and the mark's time is
+  the latest viewing's, so a day before it does not move the mark back. A day
+  after today in the zone is refused, 400 `watched_on_in_future`; a value
+  that is no day, or `watched_on` sent with `played_ms_ago`, 400
+  `watched_on_invalid`; a missing or unknown `tz`, 400 in plain text.
 
 ### Stream tokens
 

@@ -22,8 +22,38 @@ import (
 // phone's clock does not matter: the title is watched then, or later where
 // it was watched again since. Without it - or without a body, as the
 // players and the web send it - the mark is now's.
+//
+// WatchedOn (16.C30): a mark set by hand for the day the title was watched,
+// YYYY-MM-DD in the viewer's time zone (the tz query parameter, as the
+// viewings routes have it): today or earlier. The viewing is at noon of that
+// day in the zone. It is not sent with played_ms_ago, which says the same
+// thing another way.
 type watchedBody struct {
-	PlayedMsAgo *int64 `json:"played_ms_ago,omitempty"`
+	PlayedMsAgo *int64  `json:"played_ms_ago,omitempty"`
+	WatchedOn   *string `json:"watched_on,omitempty"`
+}
+
+var (
+	watchedOnBoth = codeAnswer{Error: "watched_on_invalid",
+		Detail: "watched_on and played_ms_ago are not sent together"}
+	watchedOnForm = codeAnswer{Error: "watched_on_invalid",
+		Detail: "watched_on is a day, YYYY-MM-DD"}
+	watchedOnFuture = codeAnswer{Error: "watched_on_in_future",
+		Detail: "watched_on is today or earlier in the viewer's time zone"}
+)
+
+// watchedOnTime is the time a mark for the day on is recorded at: noon of
+// that day in loc. It is a refusal (400) for a day that is not YYYY-MM-DD
+// or is a real day neither, and for one after today in loc.
+func watchedOnTime(on string, loc *time.Location, now time.Time) (time.Time, *codeAnswer) {
+	day, err := time.ParseInLocation("2006-01-02", on, loc)
+	if err != nil || day.Format("2006-01-02") != on {
+		return time.Time{}, &watchedOnForm
+	}
+	if on > now.In(loc).Format("2006-01-02") {
+		return time.Time{}, &watchedOnFuture
+	}
+	return time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, loc), nil
 }
 
 // postWatched marks an item as fully watched for the current user.
@@ -35,7 +65,9 @@ type watchedBody struct {
 // play of a file that holds several episodes watches each of them: the
 // row is written for every episode of the file the item plays (fileOf).
 // A mark sent with its age (played_ms_ago) is watched at now() minus it,
-// never over a later watch (store.MarkWatchedPlayed).
+// never over a later watch (store.MarkWatchedPlayed). One with a day
+// (watched_on, 16.C30) is a viewing at noon of that day, never moving the
+// mark back (store.MarkWatchedOn).
 //
 // Idempotent: re-watching just bumps watched_at.
 func postWatched(st *store.Store, kc *katalog.Client) http.HandlerFunc {
@@ -58,9 +90,27 @@ func postWatched(st *store.Store, kc *katalog.Client) http.HandlerFunc {
 				return
 			}
 		}
+		var on time.Time
+		if body.WatchedOn != nil {
+			if body.PlayedMsAgo != nil {
+				writeJSON(w, http.StatusBadRequest, watchedOnBoth)
+				return
+			}
+			loc, ok := historyZone(w, r)
+			if !ok {
+				return
+			}
+			var refused *codeAnswer
+			if on, refused = watchedOnTime(*body.WatchedOn, loc, time.Now()); refused != nil {
+				writeJSON(w, http.StatusBadRequest, refused)
+				return
+			}
+		}
 		ids := fileOf(r, st, kc, userID, itemID)
 		var err error
-		if body.PlayedMsAgo == nil {
+		if body.WatchedOn != nil {
+			err = st.MarkWatchedOn(r.Context(), userID, on, ids...)
+		} else if body.PlayedMsAgo == nil {
 			err = st.MarkWatched(r.Context(), userID, ids...)
 		} else {
 			// An age below zero (a clock set back since) is now's.

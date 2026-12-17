@@ -221,6 +221,39 @@ func (s *Store) MarkWatchedPlayed(ctx context.Context, userID string, ago time.D
 	})
 }
 
+// MarkWatchedOn is a mark set by hand for a day the viewer chose (16.C30):
+// a viewing at at, the noon of that day in the viewer's zone, which the
+// caller works out; where at is later than now (the day is today and noon is
+// still to come) it is now, so that no viewing is in the future. Unlike the
+// player's mark it always adds a viewing - a title marked again is a rewatch
+// - and the mark's time is the latest viewing's: a day before the mark's
+// does not move it back. The play's own position is not looked at
+// (markJoinsItsPlay): the day was chosen.
+func (s *Store) MarkWatchedOn(ctx context.Context, userID string, at time.Time, itemIDs ...string) error {
+	itemIDs = distinct(itemIDs)
+	if s == nil || s.p == nil || userID == "" || len(itemIDs) == 0 {
+		return nil
+	}
+	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		if err := lockRows(ctx, tx, userID, itemIDs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO viewings (user_id, item_id, watched_at)
+			 SELECT $1::varchar, id, LEAST($3::timestamptz, now()) FROM unnest($2::text[]) AS t(id)`,
+			userID, itemIDs, at); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx,
+			`INSERT INTO watched_history AS w (user_id, item_id, watched_at)
+			 SELECT $1, id, LEAST($3::timestamptz, now()) FROM unnest($2::text[]) AS t(id)
+			 ON CONFLICT (user_id, item_id) DO UPDATE
+			   SET watched_at = GREATEST(w.watched_at, EXCLUDED.watched_at)`,
+			userID, itemIDs, at)
+		return err
+	})
+}
+
 // addViewings adds a viewing of each of userID's itemIDs at at (a SQL
 // expression for the time; arg is its $3, if it has one): every mark made
 // is a viewing, the player's at the end of a play and the watched toggle's
