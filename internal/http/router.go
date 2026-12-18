@@ -154,6 +154,9 @@ func NewRouter(cfg config.Config, st *store.Store, events *eventsse.Broker) (htt
 			// The watch history by month and a month's viewings (16.C29).
 			r.Get("/me/viewings/months", listViewingMonths(st, kc))
 			r.Get("/me/viewings", listViewings(st, kc))
+			// A viewing moved to another day or deleted (16.C31).
+			r.Patch("/me/viewings/{viewingId}", patchViewing(st))
+			r.Delete("/me/viewings/{viewingId}", deleteViewing(st))
 			r.With(title).Get("/items/{id}/segments", itemSegments(kc, streamKC))
 			r.With(title).Get("/items/{id}/similar", similarItems(st, kc))
 			// People search + filmography (search an actor → see their

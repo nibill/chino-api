@@ -1,12 +1,15 @@
 package http
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/zaentrum/chino-api/internal/auth"
 	"github.com/zaentrum/chino-api/internal/katalog"
 	"github.com/zaentrum/chino-api/internal/store"
@@ -170,6 +173,14 @@ func listViewingMonths(st *store.Store, kc *katalog.Client) http.HandlerFunc {
 	}
 }
 
+// viewingRow is a row of the history: the title as /me/watched gives it
+// (its own id is the title's), and viewing_id, the id of the viewing that
+// PATCH and DELETE /me/viewings/{viewingId} name (16.C31).
+type viewingRow struct {
+	watchedItem
+	ViewingID int64 `json:"viewing_id"`
+}
+
 // listViewings answers GET /me/viewings?month=YYYY-MM&kind=&tz=&limit=&offset=:
 // one month's viewings under the choice, newest first, one row for each
 // viewing (a title watched twice is two rows), each as an item of
@@ -227,7 +238,7 @@ func listViewings(st *store.Store, kc *katalog.Client) http.HandlerFunc {
 		rows = rows[min(offset, count):]
 		rows = rows[:min(limit, len(rows))]
 
-		out := make([]watchedItem, len(rows))
+		out := make([]viewingRow, len(rows))
 		failed := make([]error, len(rows))
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 6)
@@ -245,7 +256,10 @@ func listViewings(st *store.Store, kc *katalog.Client) http.HandlerFunc {
 					failed[i] = err
 					return
 				}
-				out[i] = watchedItem{Item: *item, WatchedAt: row.WatchedAt.In(loc).Format(time.RFC3339)}
+				out[i] = viewingRow{
+					watchedItem: watchedItem{Item: *item, WatchedAt: row.WatchedAt.In(loc).Format(time.RFC3339)},
+					ViewingID:   row.ID,
+				}
 			}(i, row)
 		}
 		wg.Wait()
@@ -260,4 +274,94 @@ func listViewings(st *store.Store, kc *katalog.Client) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"count": count, "items": out})
 	}
+}
+
+// viewingID is the viewing the request names, {viewingId}. One that is no number is
+// a viewing nobody has: 404, as for an id that no row of the account has.
+func viewingID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "viewingId"), 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, errViewingUnknown, http.StatusNotFound)
+		return 0, false
+	}
+	return id, true
+}
+
+const errViewingUnknown = "no such viewing"
+
+// patchViewing answers PATCH /me/viewings/{viewingId}?tz=: it moves the viewing to
+// the day watched_on (16.C31), under the rules of a manual mark (16.C30):
+// YYYY-MM-DD in the viewer's zone tz, today or earlier (400
+// watched_on_in_future for a later day, watched_on_invalid for a value that is
+// no day or a body without it), stored at noon of that day in the zone, or now
+// where that noon is still to come. A viewing recorded by playback moves too.
+// The title's mark follows its newest viewing. 204; 404 for a viewing the
+// account does not have.
+func patchViewing(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		userID, _ := auth.SubjectFromContext(r.Context())
+		if userID == "" {
+			http.Error(w, "no subject", http.StatusUnauthorized)
+			return
+		}
+		id, good := viewingID(w, r)
+		if !good {
+			return
+		}
+		loc, good := historyZone(w, r)
+		if !good {
+			return
+		}
+		var body struct {
+			WatchedOn *string `json:"watched_on"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "body is JSON", http.StatusBadRequest)
+			return
+		}
+		if body.WatchedOn == nil {
+			writeJSON(w, http.StatusBadRequest, watchedOnForm)
+			return
+		}
+		at, refused := watchedOnTime(*body.WatchedOn, loc, time.Now())
+		if refused != nil {
+			writeJSON(w, http.StatusBadRequest, refused)
+			return
+		}
+		if err := st.MoveViewing(r.Context(), userID, id, at); err != nil {
+			viewingFailed(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// deleteViewing answers DELETE /me/viewings/{viewingId}: it deletes the viewing
+// (16.C31). The title's mark follows its newest remaining viewing, and is
+// taken off with none left. 204; 404 for a viewing the account does not have.
+func deleteViewing(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		userID, _ := auth.SubjectFromContext(r.Context())
+		if userID == "" {
+			http.Error(w, "no subject", http.StatusUnauthorized)
+			return
+		}
+		id, good := viewingID(w, r)
+		if !good {
+			return
+		}
+		if err := st.DeleteViewing(r.Context(), userID, id); err != nil {
+			viewingFailed(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func viewingFailed(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrViewingNotFound) {
+		http.Error(w, errViewingUnknown, http.StatusNotFound)
+		return
+	}
+	storeFailed(w, r, err)
 }

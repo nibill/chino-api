@@ -736,6 +736,23 @@ says whether it may offer them. Two routes serve it.
   after today in the zone is refused, 400 `watched_on_in_future`; a value
   that is no day, or `watched_on` sent with `played_ms_ago`, 400
   `watched_on_invalid`; a missing or unknown `tz`, 400 in plain text.
+- `GET /api/v1/me/viewings` (16.C29) gives each row of the watch history as
+  a title with `watched_at`, and `viewing_id`, the id of that viewing (the
+  row's `id` is the title's). `PATCH /api/v1/me/viewings/{viewingId}?tz=ZONE` with
+  `{"watched_on":"YYYY-MM-DD"}` (16.C31) moves that viewing to another day
+  under the rules of `watched_on` above (noon of the day in the zone, or now
+  where that noon is still to come; the same 400 codes `watched_on_in_future`
+  and `watched_on_invalid`; `tz` required), whether playback or a mark by
+  hand recorded it, and answers 204. `DELETE /api/v1/me/viewings/{viewingId}`
+  deletes it, 204. Both answer 404 for an id the account does not have. In
+  the same transaction the title's mark follows its newest viewing: where
+  that viewing's time changed (moved, or the newest deleted) the mark's time
+  becomes the new newest viewing's, and with none left it is taken off; a
+  change of a viewing that is not the newest leaves the mark as it is (the Watched
+  pill goes, the title leaves `GET /api/v1/me/watched` and the history). A
+  title taken off by `DELETE /api/v1/me/items/{id}/watched` that has
+  viewings does not get a mark back from a change. Only that title's viewing
+  changes, not the other titles of a file that plays several.
 
 ### Stream tokens
 

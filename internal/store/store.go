@@ -362,6 +362,7 @@ func (s *Store) ListWatched(ctx context.Context, userID string, limit, offset in
 
 // Viewing is one time an account watched an item.
 type Viewing struct {
+	ID        int64
 	ItemID    string
 	WatchedAt time.Time
 }
@@ -382,7 +383,7 @@ func (s *Store) ListViewings(ctx context.Context, userID string, limit, offset i
 		offset = 0
 	}
 	rows, err := s.p.Query(ctx,
-		`SELECT item_id, watched_at
+		`SELECT id, item_id, watched_at
 		 FROM viewings
 		 WHERE user_id = $1
 		 ORDER BY watched_at DESC, id DESC
@@ -395,7 +396,7 @@ func (s *Store) ListViewings(ctx context.Context, userID string, limit, offset i
 	var out []Viewing
 	for rows.Next() {
 		var v Viewing
-		if err := rows.Scan(&v.ItemID, &v.WatchedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.ItemID, &v.WatchedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -410,7 +411,7 @@ func (s *Store) AllViewings(ctx context.Context, userID string) ([]Viewing, erro
 		return nil, nil
 	}
 	rows, err := s.p.Query(ctx,
-		`SELECT item_id, watched_at
+		`SELECT id, item_id, watched_at
 		 FROM viewings
 		 WHERE user_id = $1
 		 ORDER BY watched_at DESC, id DESC`,
@@ -422,7 +423,7 @@ func (s *Store) AllViewings(ctx context.Context, userID string) ([]Viewing, erro
 	var out []Viewing
 	for rows.Next() {
 		var v Viewing
-		if err := rows.Scan(&v.ItemID, &v.WatchedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.ItemID, &v.WatchedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -438,7 +439,7 @@ func (s *Store) ViewingsBetween(ctx context.Context, userID string, from, to tim
 	}
 	// watched_at is a timestamp without a zone, kept as UTC.
 	rows, err := s.p.Query(ctx,
-		`SELECT item_id, watched_at
+		`SELECT id, item_id, watched_at
 		 FROM viewings
 		 WHERE user_id = $1 AND watched_at >= $2::timestamp AND watched_at < $3::timestamp
 		 ORDER BY watched_at DESC, id DESC`,
@@ -450,12 +451,106 @@ func (s *Store) ViewingsBetween(ctx context.Context, userID string, from, to tim
 	var out []Viewing
 	for rows.Next() {
 		var v Viewing
-		if err := rows.Scan(&v.ItemID, &v.WatchedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.ItemID, &v.WatchedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// ErrViewingNotFound: the account has no viewing of that id (it is another
+// account's, or none, or was deleted meanwhile).
+var ErrViewingNotFound = errors.New("viewing not found")
+
+// MoveViewing moves the account's viewing id to at (16.C31): the noon of the
+// day the viewer chose in their zone, which the caller works out; where at is
+// later than now it is now, so that no viewing is in the future, as
+// MarkWatchedOn has it. A viewing recorded by playback moves as well as one
+// made by hand. The item's mark follows its newest viewing (syncMark), in the
+// same transaction. ErrViewingNotFound where the account has no such viewing.
+func (s *Store) MoveViewing(ctx context.Context, userID string, id int64, at time.Time) error {
+	return s.changeViewing(ctx, userID, id,
+		`UPDATE viewings SET watched_at = LEAST($3::timestamptz, now())
+		  WHERE id = $1 AND user_id = $2`, at)
+}
+
+// DeleteViewing deletes the account's viewing id (16.C31). The item's mark
+// follows its newest remaining viewing; with none left the mark is taken off
+// (syncMark). Other items, also of the same file, are not touched.
+// ErrViewingNotFound where the account has no such viewing.
+func (s *Store) DeleteViewing(ctx context.Context, userID string, id int64) error {
+	return s.changeViewing(ctx, userID, id,
+		`DELETE FROM viewings WHERE id = $1 AND user_id = $2`)
+}
+
+// changeViewing runs change (a statement on viewing $1 of account $2, with
+// args after) and then syncs the mark of the viewing's item, in one
+// transaction after the item's rows are locked as every write of a mark does.
+func (s *Store) changeViewing(ctx context.Context, userID string, id int64, change string, args ...any) error {
+	if s == nil || s.p == nil || userID == "" {
+		return ErrViewingNotFound
+	}
+	return s.asAccount(ctx, userID, func(tx pgx.Tx) error {
+		var item string
+		if err := tx.QueryRow(ctx,
+			`SELECT item_id FROM viewings WHERE id = $1 AND user_id = $2`, id, userID).Scan(&item); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrViewingNotFound
+			}
+			return err
+		}
+		if err := lockRows(ctx, tx, userID, []string{item}); err != nil {
+			return err
+		}
+		before, err := newestViewing(ctx, tx, userID, item)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, change, append([]any{id, userID}, args...)...)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 { // deleted by another request meanwhile
+			return ErrViewingNotFound
+		}
+		after, err := newestViewing(ctx, tx, userID, item)
+		if err != nil {
+			return err
+		}
+		return syncMark(ctx, tx, userID, item, before, after)
+	})
+}
+
+// newestViewing is the time of the newest viewing of userID's item, nil
+// where it has none.
+func newestViewing(ctx context.Context, tx pgx.Tx, userID, item string) (*time.Time, error) {
+	var at *time.Time
+	err := tx.QueryRow(ctx,
+		`SELECT max(watched_at) FROM viewings WHERE user_id = $1 AND item_id = $2`, userID, item).Scan(&at)
+	return at, err
+}
+
+// syncMark makes the mark of userID's item follow its newest viewing, which
+// was at before and is at after (nil for none): where the newest viewing did
+// not change the mark stays exactly as it is (a play's mark can be later than
+// its viewing, markGoesOn and markJoinsItsPlay, and Continue Watching counts
+// a mark only if it is no older than the position); where it did, the mark's
+// time becomes the new newest viewing's, and with no viewing left the mark is
+// deleted. An item with viewings but no mark (taken off, UnmarkWatched) gets
+// none: only a mark made by MarkWatched is one.
+func syncMark(ctx context.Context, tx pgx.Tx, userID, item string, before, after *time.Time) error {
+	switch {
+	case after == nil:
+		_, err := tx.Exec(ctx, `DELETE FROM watched_history WHERE user_id = $1 AND item_id = $2`, userID, item)
+		return err
+	case before != nil && before.Equal(*after):
+		return nil
+	}
+	_, err := tx.Exec(ctx,
+		`UPDATE watched_history SET watched_at = $3 WHERE user_id = $1 AND item_id = $2`,
+		userID, item, *after)
+	return err
 }
 
 // UnmarkWatched removes the watched_history row of each of itemIDs, so the
